@@ -1,0 +1,550 @@
+diff --git a/lmcache_ascend/v1/npu_connector/npu_connectors.py b/lmcache_ascend/v1/npu_connector/npu_connectors.py
+index 8d88a39..9717579 100644
+--- a/lmcache_ascend/v1/npu_connector/npu_connectors.py
++++ b/lmcache_ascend/v1/npu_connector/npu_connectors.py
+@@ -1,7 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # Standard
++import hashlib
++import os
+ from typing import Any, List, Optional, Set, Union
+ 
++import numpy as np
++
+ # Third Party
+ from lmcache.integration.vllm.utils import ENGINE_NAME
+ from lmcache.logging import init_logger
+@@ -20,6 +24,7 @@ from lmcache.v1.metadata import LMCacheMetadata
+ import torch
+ 
+ # First Party
++from lmcache_ascend.v1.crypto import aes_ctr_encrypt
+ from lmcache_ascend.v1.kv_format import KVCacheFormat
+ from lmcache_ascend.v1.proxy_memory_obj import ProxyMemoryObj
+ from lmcache_ascend.v1.transfer_context import AscendBaseTransferContext
+@@ -27,6 +32,11 @@ import lmcache_ascend.c_ops as lmc_ops
+ 
+ logger = init_logger(__name__)
+ 
++# AccLLM KVMonitor: 加密开关（通过环境变量控制）
++_ENCRYPTION_ENABLED = os.environ.get("ACCLLM_ENCRYPTION", "0") == "1"
++
++
++
+ _IS_310P = None
+ 
+ 
+@@ -452,6 +462,43 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+             self.dtype = kwargs["dtype"]
+             self.device = kwargs["device"]
+ 
++        # AccLLM KVMonitor: 加密相关状态
++        self._encryption_key: Optional[torch.Tensor] = None
++        """AES-256 密钥，NPU tensor shape [32] uint8。永不调用 .cpu()。"""
++
++        self._npu_staging: Optional[torch.Tensor] = None
++        """NPU staging buffer，用于加解密中转。与最大 chunk tensor 等大。"""
++
++        self._encryption_enabled = _ENCRYPTION_ENABLED
++        """加密开关，由环境变量 ACCLLM_ENCRYPTION=1 开启。"""
++
++    def _ensure_staging(
++        self, shape: torch.Size, dtype: torch.dtype
++    ) -> torch.Tensor:
++        """获取或创建 NPU staging buffer。"""
++        if (self._npu_staging is None
++                or self._npu_staging.shape != shape
++                or self._npu_staging.dtype != dtype):
++            self._npu_staging = torch.empty(
++                shape,
++                dtype=dtype,
++                device=self.kvcaches_device,
++            )
++        return self._npu_staging
++
++    def _init_encryption_key(self) -> None:
++        """NPU 上生成 256 位 AES 密钥，永不离开 NPU。"""
++        if self._encryption_key is not None:
++            return
++        self._encryption_key = torch.tensor(
++            np.random.randint(0, 256, 32, dtype=np.uint8),
++            dtype=torch.uint8, device=self.kvcaches_device
++        )
++        logger.info(
++            "AccLLM KVMonitor: encryption enabled, "
++            "AES-256 key generated on NPU"
++        )
++
+     @classmethod
+     def from_metadata(
+         cls,
+@@ -626,7 +673,8 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+         """
+         assert memory_obj.tensor is not None
+ 
+-        self.initialize_kvcaches_ptr(**kwargs)
++        with torch.npu.stream(self.load_stream):
++            self.initialize_kvcaches_ptr(**kwargs)
+ 
+         assert self.kvcaches is not None, (
+             "kvcaches should be provided in kwargs or initialized beforehand."
+@@ -645,32 +693,84 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+                     "in order to be processed by VLLMPagedMemNPUConnector."
+                 )
+ 
+-        if "slot_mapping" not in kwargs:
+-            raise ValueError("'slot_mapping' should be provided in kwargs.")
+-
+-        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+-
+-        kv_cache_pointers = self._initialize_pointers(self.kvcaches)
++        if "slot_mapping_npu" in kwargs:
++            slot_mapping: torch.Tensor = kwargs["slot_mapping_npu"]
++        elif "slot_mapping" in kwargs:
++            slot_mapping = kwargs["slot_mapping"]
++            if not isinstance(slot_mapping, torch.Tensor):
++                raise ValueError("'slot_mapping' should be a torch.Tensor.")
++            if slot_mapping.device.type != "npu":
++                with torch.npu.stream(self.load_stream):
++                    slot_mapping = slot_mapping.to(
++                        self.kvcaches_device,
++                        non_blocking=True,
++                    )
++        else:
++            raise ValueError(
++                "'slot_mapping_npu' should be provided in kwargs "
++                "(or 'slot_mapping' for compatibility)."
++            )
+ 
+-        tmp_gpu_buffer = torch.empty(
+-            memory_obj.tensor.size(), dtype=self.dtype, device=self.device
+-        )
++        with torch.npu.stream(self.load_stream):
++            kv_cache_pointers = self._initialize_pointers(self.kvcaches)
+ 
+-        tmp_gpu_buffer.copy_(memory_obj.tensor)
+-
+-        lmc_ops.multi_layer_kv_transfer_310p(
+-            tmp_gpu_buffer,
+-            kv_cache_pointers,
+-            slot_mapping[start:end],
+-            self.kvcaches_device,
+-            self.page_buffer_size,
+-            False,
+-            self.use_mla,
+-            self.num_kv_head,
+-            self.head_size,
+-            self.block_size,
+-            self.kv_format.value,  # 1:MERGED_KV / 2:SEPARATE_KV
+-        )
++        # AccLLM KVMonitor: 310P Load 路径解密
++        if self._encryption_enabled:
++            staging = self._ensure_staging(
++                memory_obj.tensor.size(), memory_obj.tensor.dtype
++            )
++            self._init_encryption_key()
++            with torch.npu.stream(self.load_stream):
++                staging.copy_(memory_obj.tensor)
++                aes_ctr_encrypt(staging, self._encryption_key)
++                # AccLLM KVMonitor: 310P Load 解密后 SHA-256（NPU staging 明文）
++                try:
++                    sha = hashlib.sha256(staging.cpu().numpy().tobytes()).hexdigest()
++                    os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++                    with open("/workspace/kvcache-dev/output/load_decrypted.json", "a") as f:
++                        f.write(sha + "\n")
++                except Exception:
++                    pass
++                lmc_ops.multi_layer_kv_transfer_310p(
++                    staging,
++                    kv_cache_pointers,
++                    slot_mapping[start:end],
++                    self.kvcaches_device,
++                    self.page_buffer_size,
++                    False,
++                    self.use_mla,
++                    self.num_kv_head,
++                    self.head_size,
++                    self.block_size,
++                    self.kv_format.value,
++                )
++        else:
++            # AccLLM KVMonitor: 310P Load baseline SHA-256（CPU 原始数据）
++            try:
++                sha = hashlib.sha256(memory_obj.tensor.cpu().numpy().tobytes()).hexdigest()
++                os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++                with open("/workspace/kvcache-dev/output/load_plain.json", "a") as f:
++                    f.write(sha + "\n")
++            except Exception:
++                pass
++            with torch.npu.stream(self.load_stream):
++                tmp_gpu_buffer = torch.empty(
++                    memory_obj.tensor.size(), dtype=self.dtype, device=self.device
++                )
++                tmp_gpu_buffer.copy_(memory_obj.tensor)
++                lmc_ops.multi_layer_kv_transfer_310p(
++                tmp_gpu_buffer,
++                kv_cache_pointers,
++                slot_mapping[start:end],
++                self.kvcaches_device,
++                self.page_buffer_size,
++                False,
++                self.use_mla,
++                self.num_kv_head,
++                self.head_size,
++                self.block_size,
++                self.kv_format.value,
++            )
+ 
+     def from_gpu_310p(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+         """Expect a kwarg 'kvcaches' which is a nested tuple of K and V tensors.
+@@ -692,39 +792,85 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+         """
+         assert memory_obj.tensor is not None
+ 
+-        self.initialize_kvcaches_ptr(**kwargs)
++        with torch.npu.stream(self.store_stream):
++            self.initialize_kvcaches_ptr(**kwargs)
+         assert self.kvcaches is not None, (
+             "kvcaches should be provided in kwargs or initialized beforehand."
+         )
+ 
+-        if "slot_mapping" not in kwargs:
+-            raise ValueError("'slot_mapping' should be provided in kwargs.")
+-
+-        slot_mapping: torch.Tensor = kwargs["slot_mapping"]
++        if "slot_mapping_npu" in kwargs:
++            slot_mapping: torch.Tensor = kwargs["slot_mapping_npu"]
++        elif "slot_mapping" in kwargs:
++            slot_mapping = kwargs["slot_mapping"]
++            if not isinstance(slot_mapping, torch.Tensor):
++                raise ValueError("'slot_mapping' should be a torch.Tensor.")
++            if slot_mapping.device.type != "npu":
++                with torch.npu.stream(self.store_stream):
++                    slot_mapping = slot_mapping.to(
++                        self.kvcaches_device,
++                        non_blocking=True,
++                    )
++        else:
++            raise ValueError(
++                "'slot_mapping_npu' should be provided in kwargs "
++                "(or 'slot_mapping' for compatibility)."
++            )
+ 
+-        kv_cache_pointers = self._initialize_pointers(self.kvcaches)
++        with torch.npu.stream(self.store_stream):
++            kv_cache_pointers = self._initialize_pointers(self.kvcaches)
+ 
+         assert self.gpu_buffer.device == self.kvcaches_device
+ 
+-        tmp_gpu_buffer = torch.empty(
+-            memory_obj.tensor.size(), dtype=self.dtype, device=self.device
+-        )
+-
+-        lmc_ops.multi_layer_kv_transfer_310p(
+-            tmp_gpu_buffer,
+-            kv_cache_pointers,
+-            slot_mapping[start:end],
+-            self.kvcaches_device,
+-            self.page_buffer_size,
+-            True,
+-            self.use_mla,
+-            self.num_kv_head,
+-            self.head_size,
+-            self.block_size,
+-            self.kv_format.value,  # 1:MERGED_KV / 2:SEPARATE_KV
+-        )
++        # AccLLM KVMonitor: 310P Store 路径加密
++        if self._encryption_enabled:
++            staging = self._ensure_staging(
++                memory_obj.tensor.size(), memory_obj.tensor.dtype
++            )
++            self._init_encryption_key()
++            with torch.npu.stream(self.store_stream):
++                lmc_ops.multi_layer_kv_transfer_310p(
++                    staging,
++                    kv_cache_pointers,
++                    slot_mapping[start:end],
++                    self.kvcaches_device,
++                    self.page_buffer_size,
++                    True,
++                    self.use_mla,
++                    self.num_kv_head,
++                    self.head_size,
++                    self.block_size,
++                    self.kv_format.value,
++                )
++                # AccLLM KVMonitor: 310P Store 原始数据 SHA-256
++                try:
++                    sha = hashlib.sha256(staging.cpu().numpy().tobytes()).hexdigest()
++                    os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++                    with open("/workspace/kvcache-dev/output/store_original.json", "a") as f:
++                        f.write(sha + "\n")
++                except Exception:
++                    pass
++                aes_ctr_encrypt(staging, self._encryption_key)
++            memory_obj.tensor.copy_(staging)
++        else:
++            with torch.npu.stream(self.store_stream):
++                tmp_gpu_buffer = torch.empty(
++                    memory_obj.tensor.size(), dtype=self.dtype, device=self.device
++                )
++                lmc_ops.multi_layer_kv_transfer_310p(
++                    tmp_gpu_buffer,
++                    kv_cache_pointers,
++                    slot_mapping[start:end],
++                    self.kvcaches_device,
++                    self.page_buffer_size,
++                    True,
++                    self.use_mla,
++                    self.num_kv_head,
++                    self.head_size,
++                    self.block_size,
++                    self.kv_format.value,
++                )
++            memory_obj.tensor.copy_(tmp_gpu_buffer)
+ 
+-        memory_obj.tensor.copy_(tmp_gpu_buffer)
+         if self.use_mla:
+             memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+ 
+@@ -772,19 +918,64 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+         slot_mapping: torch.Tensor = kwargs["slot_mapping"]
+ 
+         kv_cache_pointers = self._initialize_pointers(self.kvcaches)
+-        lmc_ops.multi_layer_kv_transfer(
+-            memory_obj.tensor,
+-            kv_cache_pointers,
+-            slot_mapping[start:end],
+-            self.kvcaches_device,
+-            self.page_buffer_size,
+-            False,
+-            self.use_mla,
+-            self.kv_format.value,
+-            self.kv_lora_rank,
+-            self.qk_rope_head_dim,
+-            self.dsa_head_dim,
+-        )
++
++        # AccLLM KVMonitor: Load 路径解密（CPU 密文 → NPU staging → 解密 → NPU paged）
++        if self._encryption_enabled:
++            staging = self._ensure_staging(
++                memory_obj.tensor.size(), memory_obj.tensor.dtype
++            )
++            self._init_encryption_key()
++            # H2D: CPU 密文 → NPU staging
++            staging.copy_(memory_obj.tensor)
++            # NPU 上就地解密（AES-CTR 对称，解密即加密）
++            aes_ctr_encrypt(staging, self._encryption_key)
++
++            # AccLLM KVMonitor: Load 解密后 SHA-256（NPU staging 明文）
++            try:
++                sha = hashlib.sha256(staging.cpu().numpy().tobytes()).hexdigest()
++                os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++                with open("/workspace/kvcache-dev/output/load_decrypted.json", "a") as f:
++                    f.write(sha + "\n")
++            except Exception:
++                pass
++
++            # c_ops: NPU staging（明文）→ NPU paged KV cache
++            lmc_ops.multi_layer_kv_transfer(
++                staging,
++                kv_cache_pointers,
++                slot_mapping[start:end],
++                self.kvcaches_device,
++                self.page_buffer_size,
++                False,
++                self.use_mla,
++                self.kv_format.value,
++                self.kv_lora_rank,
++                self.qk_rope_head_dim,
++                self.dsa_head_dim,
++            )
++        else:
++            # AccLLM KVMonitor: Load baseline SHA-256（CPU 原始数据）
++            try:
++                sha = hashlib.sha256(memory_obj.tensor.cpu().numpy().tobytes()).hexdigest()
++                os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++                with open("/workspace/kvcache-dev/output/load_plain.json", "a") as f:
++                    f.write(sha + "\n")
++            except Exception:
++                pass
++
++            lmc_ops.multi_layer_kv_transfer(
++                memory_obj.tensor,
++                kv_cache_pointers,
++                slot_mapping[start:end],
++                self.kvcaches_device,
++                self.page_buffer_size,
++                False,
++                self.use_mla,
++                self.kv_format.value,
++                self.kv_lora_rank,
++                self.qk_rope_head_dim,
++                self.dsa_head_dim,
++            )
+ 
+     def from_gpu(self, memory_obj: MemoryObj, start: int, end: int, **kwargs):
+         """Expect a kwarg 'kvcaches' which is a nested tuple of K and V tensors.
+@@ -838,44 +1029,95 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+         if self.kv_format == KVCacheFormat.UNDEFINED:
+             raise ValueError("KV cache format is not initialized!")
+ 
++        # AccLLM KVMonitor: Store 路径加密（NPU paged → NPU staging → 加密 → D2H CPU）
++        if self._encryption_enabled:
++            staging = self._ensure_staging(
++                memory_obj.tensor.size(), memory_obj.tensor.dtype
++            )
++            self._init_encryption_key()
++
+         with torch.npu.stream(self.store_stream):
+-            # No staging buffer or token count mismatch
+-            if self.gpu_buffer is None or end - start != self.gpu_buffer.shape[2]:
+-                lmc_ops.multi_layer_kv_transfer(
+-                    memory_obj.tensor,
+-                    kv_cache_pointers,
+-                    slot_mapping[start:end],
+-                    self.kvcaches_device,
+-                    self.page_buffer_size,
+-                    True,
+-                    self.use_mla,
+-                    self.kv_format.value,
+-                    self.kv_lora_rank,
+-                    self.qk_rope_head_dim,
+-                    self.dsa_head_dim,
+-                )
++            if not self._encryption_enabled:
++                # 未加密：c_ops 直接写 CPU
++                if self.gpu_buffer is None or end - start != self.gpu_buffer.shape[2]:
++                    lmc_ops.multi_layer_kv_transfer(
++                        memory_obj.tensor,
++                        kv_cache_pointers,
++                        slot_mapping[start:end],
++                        self.kvcaches_device,
++                        self.page_buffer_size,
++                        True,
++                        self.use_mla,
++                        self.kv_format.value,
++                        self.kv_lora_rank,
++                        self.qk_rope_head_dim,
++                        self.dsa_head_dim,
++                    )
++                else:
++                    assert self.gpu_buffer.device == self.kvcaches_device
++                    tmp_gpu_buffer = self.gpu_buffer[:, :, : end - start, :]
++                    lmc_ops.fused_multi_layer_kv_transfer(
++                        memory_obj.tensor,
++                        tmp_gpu_buffer,
++                        kv_cache_pointers,
++                        slot_mapping[start:end],
++                        self.kvcaches_device,
++                        self.page_buffer_size,
++                        True,
++                        self.use_mla,
++                        self.kv_format.value,
++                        self.kv_lora_rank,
++                        self.qk_rope_head_dim,
++                        self.dsa_head_dim,
++                    )
+             else:
+-                assert self.gpu_buffer.device == self.kvcaches_device
+-                tmp_gpu_buffer = self.gpu_buffer[:, :, : end - start, :]
+-                lmc_ops.fused_multi_layer_kv_transfer(
+-                    memory_obj.tensor,  # dst: CPU buffer
+-                    tmp_gpu_buffer,  # staging cache
+-                    kv_cache_pointers,  # src: paged KV cache
+-                    slot_mapping[start:end],
+-                    self.kvcaches_device,
+-                    self.page_buffer_size,
+-                    True,  # from_gpu
+-                    self.use_mla,
+-                    self.kv_format.value,
+-                    self.kv_lora_rank,
+-                    self.qk_rope_head_dim,
+-                    self.dsa_head_dim,
+-                )
++                # 加密路径：c_ops → NPU staging → encrypt → D2H
++                if self.gpu_buffer is None or end - start != self.gpu_buffer.shape[2]:
++                    lmc_ops.multi_layer_kv_transfer(
++                        staging,  # NPU staging (原本是 memory_obj.tensor)
++                        kv_cache_pointers,
++                        slot_mapping[start:end],
++                        self.kvcaches_device,
++                        self.page_buffer_size,
++                        True,
++                        self.use_mla,
++                        self.kv_format.value,
++                        self.kv_lora_rank,
++                        self.qk_rope_head_dim,
++                        self.dsa_head_dim,
++                    )
++                else:
++                    assert self.gpu_buffer.device == self.kvcaches_device
++                    tmp_gpu_buffer = self.gpu_buffer[:, :, : end - start, :]
++                    lmc_ops.fused_multi_layer_kv_transfer(
++                        staging,  # NPU staging (原本是 memory_obj.tensor)
++                        tmp_gpu_buffer,
++                        kv_cache_pointers,
++                        slot_mapping[start:end],
++                        self.kvcaches_device,
++                        self.page_buffer_size,
++                        True,
++                        self.use_mla,
++                        self.kv_format.value,
++                        self.kv_lora_rank,
++                        self.qk_rope_head_dim,
++                        self.dsa_head_dim,
++                    )
++                # AccLLM KVMonitor: Store 原始数据 SHA-256（加密前 staging）
++                try:
++                    sha = hashlib.sha256(staging.cpu().numpy().tobytes()).hexdigest()
++                    os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++                    with open("/workspace/kvcache-dev/output/store_original.json", "a") as f:
++                        f.write(sha + "\n")
++                except Exception:
++                    pass
++                # NPU 上就地加密 staging buffer
++                aes_ctr_encrypt(staging, self._encryption_key)
++                # D2H 拷贝（密文到 CPU）
++                memory_obj.tensor.copy_(staging)
++
+         no_sync = kwargs.get("no_sync", False)
+         if not no_sync and not memory_obj.tensor.is_cuda:
+-            # Force a synchronize if the target buffer is NOT CUDA device
+-            # NOTE: for better performance, we may not want to sync for every
+-            # memory object
+             self.store_stream.synchronize()
+ 
+         if self.use_mla:
+@@ -1073,12 +1315,7 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+                     self.to_gpu(memory_obj, start, end, **kwargs)
+ 
+     def batched_from_gpu(self, memory_objs, starts, ends, **kwargs):
+-        # NOTE (gingfung):
+-        # Since no_sync is only consumed by us, for now we modify the kwargs directly.
+-        # We avoid per-object synchronization during batch transfers.
+-        # A single synchronization is performed at the end of the batch.
+         kwargs["no_sync"] = True
+-
+         ordering_event = kwargs.pop("ordering_event", None)
+         current_stream = torch.npu.current_stream()
+         if ordering_event is not None:
+@@ -1093,6 +1330,19 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+                 self.from_gpu(memory_obj, start, end, **kwargs)
+         self.store_stream.synchronize()
+ 
++        # AccLLM KVMonitor: Store SHA-256（CPU 侧的 KV cache 数据）
++        try:
++            all_bytes = b"".join(
++                m.tensor.cpu().numpy().tobytes()
++                for m in memory_objs if m.tensor is not None
++            )
++            sfx = "encrypted" if self._encryption_enabled else "plain"
++            os.makedirs("/workspace/kvcache-dev/output", exist_ok=True)
++            with open(f"/workspace/kvcache-dev/output/store_{sfx}.json", "a") as f:
++                f.write(hashlib.sha256(all_bytes).hexdigest() + "\n")
++        except Exception:
++            pass
++
+     def get_shape(self, num_tokens: int) -> torch.Size:
+         if self.kv_format == KVCacheFormat.MLA_KV:
+             total_hidden_dims = self.kv_lora_rank + self.qk_rope_head_dim

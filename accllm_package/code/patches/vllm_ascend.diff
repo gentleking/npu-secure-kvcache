@@ -1,0 +1,17 @@
+diff --git a/vllm_ascend/_310p/model_runner_310p.py b/vllm_ascend/_310p/model_runner_310p.py
+index b16c53e0..da79db22 100644
+--- a/vllm_ascend/_310p/model_runner_310p.py
++++ b/vllm_ascend/_310p/model_runner_310p.py
+@@ -209,9 +209,9 @@ class NPUModelRunner310(NPUModelRunner):
+             Dict[str, torch.Tensor]: A map between layer names to their
+             corresponding memory buffer for KV cache.
+         """
+-        # 310P limitation: KV transfer is not supported
+-        if self.vllm_config.kv_transfer_config is not None:
+-            raise ValueError("KV cache transfer is not supported for 310P.")
++        # AccLLM 310P limitation: KV transfer is not supported
++        # if self.vllm_config.kv_transfer_config is not None:
++        #     raise ValueError("KV cache transfer is not supported for 310P.")
+         if self.use_sparse:
+             raise ValueError("Deepseek Sparse Attention is not supported for 310P.")
+         if self.model_config.use_mla:

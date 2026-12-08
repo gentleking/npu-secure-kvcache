@@ -1,0 +1,67 @@
+KV Cache 加密性能优化方案
+
+
+方案 1：流水线方式（双缓冲重叠加密与 D2H）
+
+当前 batched_from_gpu() 中 N 个 chunk 串行处理：
+  chunk0: c_ops → aes_ctr_encrypt → D2H
+  chunk1: c_ops → aes_ctr_encrypt → D2H
+  ...
+
+每个阶段独占 staging buffer，不可重叠。
+
+使用双缓冲可以让加密和 D2H 重叠：
+  buffer A: c_ops → aes_ctr_encrypt → D2H
+  buffer B: (同时) c_ops → aes_ctr_encrypt → D2H
+
+      时序:
+        T0: c_ops(A)
+        T1: aes_ctr_encrypt(A) + c_ops(B)          ← 重叠
+        T2: D2H(A) + aes_ctr_encrypt(B)             ← 重叠
+        T3: D2H(B)
+
+需要分配两份 staging buffer（buffer_A, buffer_B），alternating 使用。
+
+预期效果：对多 chunk 场景，将总时间从 sum(Tc + Te + Td2h) 降低到
+Tc + N * max(Te, Tc, Td2h)，其中 Tc=c_ops 耗时, Te=encrypt 耗时,
+Td2h=D2H 耗时。
+
+
+方案 2：多 chunk 批量加解密
+
+当前每个 chunk 独立调用一次 aes_ctr_encrypt：
+  aes_ctr_encrypt(staging_0, key)   ← 算子 launch
+  aes_ctr_encrypt(staging_1, key)   ← 算子 launch
+  aes_ctr_encrypt(staging_2, key)   ← 算子 launch
+  aes_ctr_encrypt(staging_3, key)   ← 算子 launch
+
+改进：将所有 chunk 拼成一个大 tensor，调用一次：
+  big_staging = torch.cat([staging_0, staging_1, staging_2, staging_3])
+  aes_ctr_encrypt(big_staging, key)  ← 1 次算子 launch
+
+然后按原 chunk 偏移拆开分别 D2H。
+
+优点：
+  - 算子 launch 开销从 N 次降为 1 次
+  - TQue 流水线初始化只做一次
+  - 对短 chunk（256 tokens）效果尤为显著
+
+缺点：
+  - 需要额外一次拼接的显存操作（或提前分配连续大 buffer）
+  - 不适合流式逐 chunk 吐出数据的场景
+
+
+其他可能的优化方向：
+
+  1. 固定 staging buffer：复用已分配的 NPU buffer，避免每次 _ensure_staging
+     重新分配/释放，减少显存碎片
+
+  2. 加密与 compute 重叠：在模型 forward 计算下一层 attention 时，
+     对当前层已完成计算的 KV 做加密（利用逐层流水线）
+
+  3. 异步 store 优化：AscendLMCacheEngine 的异步 store 可以更早释放
+     NPU 显存，加密可在线程池中并行执行
+
+  4. 加密 + D2H 融合：当前 paged → staging(c_ops) → encrypted(aes) →
+     CPU(D2H) 共三次搬运。可尝试将 aes_ctr_encrypt 的输出直接写到
+     CPU pinned memory（绕过 staging buffer 的读出步骤）

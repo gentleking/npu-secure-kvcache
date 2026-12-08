@@ -1,0 +1,10 @@
+# Distribution archive (extract accllm_package/ instead)
+accllm_package_310p_to_910b.tar.gz
+
+# Build / Python artifacts
+__pycache__/
+*.py[cod]
+*.so
+build/
+dist/
+*.egg-info/

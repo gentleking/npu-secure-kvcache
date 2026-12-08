@@ -1,0 +1,102 @@
+diff --git a/lmcache_ascend/v1/crypto/__init__.py b/lmcache_ascend/v1/crypto/__init__.py
+new file mode 100644
+index 0000000..95c9894
+--- /dev/null
++++ b/lmcache_ascend/v1/crypto/__init__.py
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: Apache-2.0
++"""
++AES-CTR 加解密接口。
++
++提供 aes_ctr_encrypt() 函数，对 NPU tensor 进行 AES-CTR 模式加解密。
++CTR 模式下加解密为同一操作（XOR with keystream），输入密文输出明文，反之亦然。
++
++安全说明（原型阶段）:
++    当前实现使用 cryptography 库在 CPU 上生成 keystream，密钥会短暂拷贝到 CPU。
++    生产环境中应替换为纯 NPU 实现（纯 PyTorch uint8 ops），确保密钥不出 NPU。
++"""
++
++from .aes_ctr import aes_ctr_encrypt
++
++__all__ = ["aes_ctr_encrypt"]
+diff --git a/lmcache_ascend/v1/crypto/aes_ctr.py b/lmcache_ascend/v1/crypto/aes_ctr.py
+new file mode 100644
+index 0000000..9f4c770
+--- /dev/null
++++ b/lmcache_ascend/v1/crypto/aes_ctr.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++"""
++AES-CTR 加解密实现（基于 cryptography 库）。
++
++API:
++    aes_ctr_encrypt(tensor, key) -> tensor
++        tensor: NPU torch.Tensor, dtype=float16/uint8，就地修改
++        key:    NPU torch.Tensor, shape [32], dtype=uint8 (AES-256)
++
++算法:
++    AES-256-CTR: AES 加密 counter 生成 keystream，与数据 XOR。
++
++安全:
++    密钥作为 NPU tensor 传入，函数内部会短暂 .cpu() 用于 cryptography。
++    原型阶段可接受此限制，生产环境应替换为纯 NPU AES-CTR 实现。
++"""
++
++import sys
++
++import torch
++
++# cryptography 在 /usr/local/python3.11.14/lib/python3.11/site-packages 下
++sys.path.insert(0, "/usr/local/python3.11.14/lib/python3.11/site-packages")
++
++from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
++
++
++_FIXED_CTR_IV = (
++    b"AccLLM-KV-Cache!"  # 16 字节固定 IV（原型阶段使用）
++)
++
++
++def aes_ctr_encrypt(
++    tensor: torch.Tensor,
++    key: torch.Tensor,
++) -> torch.Tensor:
++    """AES-256-CTR 加解密（就地）。
++
++    CTR 模式是对称的，加解密调用同一函数。
++
++    Args:
++        tensor: NPU tensor，就地修改。支持 float16 或 uint8。
++        key: NPU tensor, shape [32], dtype=torch.uint8。AES-256 密钥。
++
++    Returns:
++        传入的 tensor（就地修改，device 不变）。
++
++    安全注意（原型阶段）:
++        - 密钥从 NPU 拷贝到 CPU（通过 .cpu().numpy()），生产环境需避免
++        - 使用固定 IV（_FIXED_CTR_IV），所有 chunk 使用相同的 counter 序列
++        - 生产环境应使用每 chunk 唯一 nonce（如 hash(chunk_key + master_nonce)）
++    """
++    orig_device = tensor.device
++
++    # ── 1. 密钥（NPU → CPU，原型阶段暂时容忍） ──
++    key_cpu = key.cpu().numpy().tobytes()
++
++    # ── 2. 展平 tensor 为 uint8 bytes ──
++    data_uint8 = tensor.view(torch.uint8)
++    data_cpu = data_uint8.cpu().numpy().tobytes()
++
++    # ── 3. AES-256-CTR 加解密 ──
++    #     使用固定 IV，加解密时读取的 nonce 一致
++    cipher = Cipher(algorithms.AES(key_cpu), modes.CTR(_FIXED_CTR_IV))
++    encryptor = cipher.encryptor()
++    result = encryptor.update(data_cpu) + encryptor.finalize()
++
++    # ── 4. 结果写回 NPU tensor ──
++    #     展平后逐字节拷贝，避免 shape 不匹配问题
++    result_flat = torch.frombuffer(result, dtype=torch.uint8).to(
++        orig_device, non_blocking=True
++    )
++    data_uint8.view(-1).copy_(result_flat)
++
++    return tensor

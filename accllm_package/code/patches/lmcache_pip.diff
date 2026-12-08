@@ -1,0 +1,24 @@
+--- lmcache_pip_original  lmcache/v1/gpu_connector/utils.py
++++ lmcache_pip_modified  lmcache/v1/gpu_connector/utils.py
+@@ 手动补丁：为 LMCache v0.4.2 添加 LayoutHints 和 permute_to_contiguous
+@@ （LMCache-Ascend main 分支需要，但 v0.4.2 缺失，无网络升级）
+
+# 文件: /usr/local/python3.11.14/lib/python3.11/site-packages/lmcache/v1/gpu_connector/utils.py
+# 在文件头添加:
+
+from dataclasses import dataclass
+from typing import Optional
+
+@dataclass
+class LayoutHints:
+    layout: str = "default"
+    kv_format: Optional[Any] = None
+
+
+def permute_to_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    """Permute KV cache tensor to contiguous layout.
+
+    This is a compatibility stub for LMCache-Ascend.
+    """
+    return tensor.contiguous()
+
