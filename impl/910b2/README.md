@@ -4,6 +4,8 @@
 加解密使用已部署的 Ascend C **AI-Core** 算子 `custom_aes_ctr`。
 
 - 实现与复现细节：见 [`docs/910b2-implementation.md`](docs/910b2-implementation.md)
+  - 第 4 节「错误与可能原因（排障记录）」列出实现中所有报错、症状、根因与修复
+  - 第 6 节「验证结果」含真实数值与注意事项（自带 `test_aes_ctr_decrypt.py` 小输入会失败，不代表真实路径）
 - 覆盖源码：`lmcache_ascend_overlay/`（覆盖到 `/workspace/LMCache-Ascend/`）
 - 增量补丁：`patches/lmcache_ascend_connector_910b.patch`
 - 脚本：`scripts/{install_stack,build_c_extension,download_model,run_verify,run_e2e}.sh`
