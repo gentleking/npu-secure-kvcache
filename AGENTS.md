@@ -4,6 +4,7 @@ AccLLM：Ascend NPU 上 KV Cache 加密卸载。`accllm_package/` 是需**覆盖
 
 ## 仓库性质
 - 这是 git 仓库（`main` → `git@github.com:gentleking/npu-secure-kvcache.git`），但无构建/CI/lint/测试框架。
+- **910B2 上的完整实现与复现脚本在 `impl/910b2/`**（分支 `feat/910b2-aesctr-aicore`）；先读 `impl/910b2/docs/910b2-implementation.md`。
 - `accllm_package/code/` 按目标仓库路径拆分，须部署到外部仓库才能跑：
   - `code/lmcache_ascend/` → LMCache-Ascend；`code/vllm_ascend/` → vLLM-Ascend
   - `code/lmcache/` → 已装的 `lmcache` pip 包；`code/aes_ctr_decrypt_op/` → C extension 工程
@@ -15,7 +16,7 @@ AccLLM：Ascend NPU 上 KV Cache 加密卸载。`accllm_package/` 是需**覆盖
 - Python 3.11.14：`/usr/local/python3.11.14/bin/python3`；torch 2.9.0+cpu、torch_npu 2.9.0。**import torch_npu 前必须 `source /usr/local/Ascend/cann-8.5.1/set_env.sh`**，否则 `libhccl.so`/`libascend_hal.so` 报错。
 - vLLM 0.19.1 + vLLM-Ascend 0.19.1rc1，均 editable，源码 `/vllm-workspace/{vllm,vllm-ascend}`。
 - 自定义 AES 算子**已编译部署**（910b kernel + `libcust_opapi.so` + `aclnn_aes_ctr_decrypt.h`，位于 `opp/vendors/custom_aes_ctr/`）；算子源码 `/root/operator/npu_aes_ctr_operator`。**本机无需重编算子**。
-- 尚未安装：`lmcache`、`LMCache-Ascend`、C 扩展 `_C*.so`、模型。
+- 本机已按 `impl/910b2` 安装并跑通：`lmcache` 0.4.5、LMCache-Ascend(dsv4)、C 扩展、Qwen2.5-7B。**跑 vLLM 前还需** `source nnal/atb/set_env.sh`、`source vllm-ascend/_cann_ops_custom/vendors/vllm-ascend/bin/set_env.bash`，并把 `cann/aarch64-linux/bin`、`cann/aarch64-linux/ccec_compiler/bin` 加入 PATH（Triton 需要，详见 `impl/910b2/docs`）。
 
 ## 版本选型（别克隆错分支）
 - AccLLM 用进程内 `LMCacheAscendConnectorV1Dynamic`，只存在于 LMCache-Ascend 分支 **`dsv4_support_045`**。
