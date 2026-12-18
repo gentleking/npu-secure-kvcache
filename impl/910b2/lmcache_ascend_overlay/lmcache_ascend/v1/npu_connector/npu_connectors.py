@@ -41,13 +41,24 @@ from lmcache_ascend.v1.slot_mapping_utils import (
     compute_mp_plane_launch_row,
 )
 from lmcache_ascend.v1.transfer_context import AscendBaseTransferContext
-from lmcache_ascend.v1.crypto import aes_ctr_encrypt
+from lmcache_ascend.v1.crypto import (
+    aes_ctr_encrypt,
+    aes_ctr_encrypt_out_async,
+    aes_ctr_workspace_size,
+    d2h_copy_async,
+)
 import lmcache_ascend.c_ops as lmc_ops
 
 logger = init_logger(__name__)
 
 # AccLLM: 加密开关（import 时读取一次，改动后需重启进程）
 _ENCRYPTION_ENABLED = os.environ.get("ACCLLM_ENCRYPTION", "0") == "1"
+# AccLLM: 流水线开关（默认开启；=0 回退旧的逐块串行路径）
+_PIPELINE_ENABLED = os.environ.get("ACCLLM_PIPELINE", "1") == "1"
+try:
+    _PIPELINE_DEPTH = max(2, int(os.environ.get("ACCLLM_PIPELINE_DEPTH", "2")))
+except ValueError:
+    _PIPELINE_DEPTH = 2
 
 _IS_310P = None
 
@@ -816,6 +827,13 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
         self._encryption_key: Optional[torch.Tensor] = None
         self._npu_staging: Optional[torch.Tensor] = None
         self._encryption_enabled: bool = _ENCRYPTION_ENABLED
+        # AccLLM: store 流水线状态（双缓冲 + 独立 D2H stream）
+        self._pipeline_enabled: bool = _PIPELINE_ENABLED
+        self._pipeline_depth: int = _PIPELINE_DEPTH
+        self._store_copy_stream: Optional[torch.npu.Stream] = None
+        self._pipeline_slots: Optional[list[dict[str, Any]]] = None
+        self._pipeline_key: Optional[tuple[tuple[int, ...], torch.dtype]] = None
+        self._pipeline_logged: bool = False
 
         if is_310p():
             assert "num_kv_head" in kwargs, ("num_kv_head should be provided in 310p",)
@@ -848,6 +866,196 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
             device=self.kvcaches_device,
         )
         logger.info("AccLLM KVMonitor: encryption enabled, AES-128 key generated on NPU")
+
+    def _ensure_store_copy_stream(self) -> torch.npu.Stream:
+        """AccLLM: 延迟创建 store D2H 拷贝 stream。"""
+        if self._store_copy_stream is None:
+            self._store_copy_stream = torch.npu.Stream(device=self.kvcaches_device)
+        return self._store_copy_stream
+
+    def _allocate_store_pipeline_slots(
+        self, shape: torch.Size, dtype: torch.dtype
+    ) -> list[dict[str, Any]]:
+        """AccLLM: 分配/复用双缓冲 slot（plain/cipher/workspace + events）。"""
+        self._init_encryption_key()
+        slots: list[dict[str, Any]] = []
+        with torch.npu.stream(self.store_stream):
+            for _ in range(self._pipeline_depth):
+                plain = torch.empty(shape, dtype=dtype, device=self.kvcaches_device)
+                cipher = torch.empty(shape, dtype=dtype, device=self.kvcaches_device)
+                ws_size = aes_ctr_workspace_size(plain, self._encryption_key, cipher)
+                workspace = torch.empty(
+                    max(1, ws_size), dtype=torch.uint8, device=self.kvcaches_device
+                )
+                slots.append(
+                    {
+                        "plain": plain,
+                        "cipher": cipher,
+                        "workspace": workspace,
+                        "encrypt_done": torch.npu.Event(),
+                        "copy_done": torch.npu.Event(),
+                    }
+                )
+        self._pipeline_slots = slots
+        self._pipeline_key = (tuple(shape), dtype)
+        return slots
+
+    def _synchronize_store_pipeline(self) -> None:
+        """AccLLM: 等待流水线中所有 D2H 与计算完成。"""
+        if self._store_copy_stream is not None:
+            self._store_copy_stream.synchronize()
+        self.store_stream.synchronize()
+
+    def _ensure_store_pipeline_slots(
+        self, shape: torch.Size, dtype: torch.dtype
+    ) -> list[dict[str, Any]]:
+        key = (tuple(shape), dtype)
+        if self._pipeline_slots is not None and self._pipeline_key == key:
+            return self._pipeline_slots
+        if self._pipeline_slots is not None:
+            # shape/dtype 变化：先排空旧流水线再重新分配
+            self._synchronize_store_pipeline()
+        return self._allocate_store_pipeline_slots(shape, dtype)
+
+    def _run_store_pipeline(
+        self,
+        memory_objs,
+        starts,
+        ends,
+        **kwargs,
+    ) -> bool:
+        """AccLLM: 双缓冲流水 store（提取+加密 与 D2H 跨 stream 重叠）。
+
+        Returns True if the batch was handled by the pipeline path; False means
+        caller should fall back to the legacy per-chunk path.
+        """
+        with torch.npu.stream(self.store_stream):
+            self.initialize_kvcaches_ptr(**kwargs)
+        assert self.kvcaches is not None, (
+            "kvcaches should be provided in kwargs or initialized beforehand."
+        )
+        with torch.npu.stream(self.store_stream):
+            kv_cache_pointers = self._initialize_pointers(self.kvcaches)
+        if self.kv_format == KVCacheFormat.UNDEFINED:
+            raise ValueError("KV cache format is not initialized!")
+
+        # 仅标准 flat 单组路径走流水；multi-plane/mixed/DSA-C8 回退旧路径
+        if self._is_mixed_format or self.kv_format == KVCacheFormat.DSA_C8_KV:
+            return False
+        if (
+            kwargs.get("slot_mappings_npu_by_group") is not None
+            and self._has_per_group_transfer_infra()
+        ):
+            return False
+
+        if "slot_mapping_npu" in kwargs:
+            slot_mapping: torch.Tensor = kwargs["slot_mapping_npu"]
+        elif "slot_mapping" in kwargs:
+            slot_mapping = kwargs["slot_mapping"]
+            if not isinstance(slot_mapping, torch.Tensor):
+                raise ValueError("'slot_mapping' should be a torch.Tensor.")
+            if slot_mapping.device.type != "npu":
+                with torch.npu.stream(self.store_stream):
+                    slot_mapping = slot_mapping.to(
+                        self.kvcaches_device, non_blocking=True
+                    )
+        else:
+            raise ValueError(
+                "'slot_mapping_npu' should be provided in kwargs "
+                "(or 'slot_mapping' for compatibility)."
+            )
+
+        with torch.npu.stream(self.store_stream):
+            self._init_encryption_key()
+        copy_stream = self._ensure_store_copy_stream()
+
+        # 前置校验所有 memory_obj，避免流水跑到一半才发现格式错误
+        for memory_obj in memory_objs:
+            if memory_obj.tensor is None:
+                return False
+            if self.use_mla:
+                if memory_obj.metadata.fmt != MemoryFormat.KV_MLA_FMT:
+                    raise ValueError(
+                        "The memory object should be in KV_MLA_FMT format in"
+                        " order to be processed by VLLMPagedMemNPUConnector."
+                    )
+            elif memory_obj.metadata.fmt != MemoryFormat.KV_2LTD:
+                raise ValueError(
+                    "The memory object should be in KV_2LTD format in "
+                    " order to be processed by VLLMPagedMemNPUConnector."
+                )
+
+        if not self._pipeline_logged:
+            self._pipeline_logged = True
+            first_shape = tuple(memory_objs[0].tensor.size())
+            logger.info(
+                "AccLLM KVMonitor: store pipeline enabled "
+                "(depth=%d, copy_stream=1, chunks=%d, first_shape=%s)",
+                self._pipeline_depth,
+                len(memory_objs),
+                first_shape,
+            )
+
+        slot_busy = [False] * self._pipeline_depth
+        try:
+            for idx, (memory_obj, start, end) in enumerate(
+                zip(memory_objs, starts, ends, strict=False)
+            ):
+                tensor = memory_obj.tensor
+                assert tensor is not None
+                old_slots = self._pipeline_slots
+                slots = self._ensure_store_pipeline_slots(
+                    tensor.size(), tensor.dtype
+                )
+                if slots is not old_slots:
+                    slot_busy = [False] * len(slots)
+                slot_idx = idx % len(slots)
+                slot = slots[slot_idx]
+
+                if slot_busy[slot_idx]:
+                    # 复用 slot 前确保上一轮 D2H 已读完 plain/cipher 缓冲
+                    self.store_stream.wait_event(slot["copy_done"])
+
+                with torch.npu.stream(self.store_stream):
+                    lmc_ops.multi_layer_kv_transfer(
+                        slot["plain"],
+                        kv_cache_pointers,
+                        slot_mapping[start:end],
+                        self.kvcaches_device,
+                        self.page_buffer_size,
+                        True,
+                        self.use_mla,
+                        self.kv_format.value,
+                        self.kv_lora_rank,
+                        self.qk_rope_head_dim,
+                        self.dsa_head_dim,
+                    )
+                    aes_ctr_encrypt_out_async(
+                        slot["plain"],
+                        self._encryption_key,
+                        slot["cipher"],
+                        slot["workspace"],
+                    )
+                    slot["encrypt_done"].record(self.store_stream)
+
+                with torch.npu.stream(copy_stream):
+                    copy_stream.wait_event(slot["encrypt_done"])
+                    d2h_copy_async(tensor, slot["cipher"])
+                    slot["copy_done"].record(copy_stream)
+
+                slot_busy[slot_idx] = True
+                if self.use_mla:
+                    memory_obj.metadata.fmt = MemoryFormat.KV_MLA_FMT
+
+            # 返回前同步：保证 batched_put 看到完整密文，且 store_stream 空闲
+            self._synchronize_store_pipeline()
+            return True
+        except BaseException:
+            try:
+                self._synchronize_store_pipeline()
+            except Exception:
+                pass
+            raise
 
     def initialize_kvcaches_ptr(self, **kwargs) -> None:
         """Initialize KV cache pointers using Ascend-safe permute for pool slices."""
@@ -2192,18 +2400,28 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
         self._ensure_mp_launch_meta_for_batch(
             starts, ends, kwargs, stream=self.store_stream
         )
-        # NOTE (gingfung):
-        # Since no_sync is only consumed by us, for now we modify the kwargs directly.
-        # We avoid per-object synchronization during batch transfers.
-        # A single synchronization is performed at the end of the batch.
-        kwargs["no_sync"] = True
-
         ordering_event = kwargs.pop("ordering_event", None)
         current_stream = torch.npu.current_stream()
         if ordering_event is not None:
             self.store_stream.wait_event(ordering_event)
         else:
             self.store_stream.wait_stream(current_stream)
+
+        # AccLLM: 默认开启双缓冲流水（加密开启 + >=2 chunks + 非310P + flat路径）
+        if (
+            self._encryption_enabled
+            and self._pipeline_enabled
+            and not is_310p()
+            and len(memory_objs) >= 2
+        ):
+            if self._run_store_pipeline(memory_objs, starts, ends, **kwargs):
+                return
+
+        # NOTE (gingfung):
+        # Since no_sync is only consumed by us, for now we modify the kwargs directly.
+        # We avoid per-object synchronization during batch transfers.
+        # A single synchronization is performed at the end of the batch.
+        kwargs["no_sync"] = True
 
         for memory_obj, start, end in zip(memory_objs, starts, ends, strict=False):
             if is_310p():

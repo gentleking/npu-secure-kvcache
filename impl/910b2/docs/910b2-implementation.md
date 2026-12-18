@@ -169,3 +169,19 @@ cp -r impl/910b2/lmcache_ascend_overlay/lmcache_ascend /workspace/LMCache-Ascend
 - 加密分支目前只处理标准 `KV_2LTD` flat 单组路径（Qwen2.5 适用）；DSA/mixed multi-plane 路径未加密。
 - 统一 staging 中转对 plain 模式有额外一次 H2D/D2H 拷贝（正确性优先）。
 - 未跑 `accllm-benchmark.py`（其硬编码的 0.6B/1.5B/7B 模型路径本机不存在）；可用 e2e 的 Round1/Round2 延迟做初步对比。
+
+## 8. Store 加密流水线（`feat/910b2-pipelined`）
+
+在本文档的 910B2 实现（同步加密 store）基础上，新增分支 `feat/910b2-pipelined`
+实现 store 路径双缓冲流水线：**上一 chunk 加密后 D2H 传输至 CPU DRAM 的同时，
+下一 chunk 在 NPU 上提取并加密**。
+
+- 完整设计/机制/性能对比/测试结果见 [`910b2-pipeline.md`](910b2-pipeline.md)。
+- 核心改动：
+  - C 扩展新增异步 out 接口 `decrypt_out_async`、`workspace_size`、`memcpy_d2h_async`；
+  - `VLLMPagedMemNPUConnectorV2` 增加双缓冲 slots + `copy_stream` + 事件同步；
+  - 默认开启 `ACCLLM_PIPELINE=1`（`=0` 回退旧路径），`ACCLLM_PIPELINE_DEPTH=2`；
+  - 单测：`tests/test_aes_ctr_async.py` 2/2、`tests/test_pipeline_store.py` 5/5；
+  - 受控微基准（14MiB chunk）：8 chunks store 164.48ms → 153.99ms（+6.8%）；
+  - 多 chunk e2e（chunk_size=128，3 chunks）：plain / encrypted+pipeline / encrypted+legacy
+    三模式全部通过且输出 6/6 完全一致。

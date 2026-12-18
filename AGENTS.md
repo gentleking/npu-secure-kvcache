@@ -4,7 +4,8 @@ AccLLM：Ascend NPU 上 KV Cache 加密卸载。`accllm_package/` 是需**覆盖
 
 ## 仓库性质
 - 这是 git 仓库（`main` → `git@github.com:gentleking/npu-secure-kvcache.git`），但无构建/CI/lint/测试框架。
-- **910B2 上的完整实现与复现脚本在 `impl/910b2/`**（分支 `feat/910b2-aesctr-aicore`）；先读 `impl/910b2/docs/910b2-implementation.md`。
+- **910B2 上的完整实现与复现脚本在 `impl/910b2/`**（基础分支 `feat/910b2-aesctr-aicore`）；先读 `impl/910b2/docs/910b2-implementation.md`。
+- **Store 加密流水线在分支 `feat/910b2-pipelined`**：默认 `ACCLLM_PIPELINE=1`（`=0` 回退旧串行路径），设计/机制/性能对比见 `impl/910b2/docs/910b2-pipeline.md`。
 - `accllm_package/code/` 按目标仓库路径拆分，须部署到外部仓库才能跑：
   - `code/lmcache_ascend/` → LMCache-Ascend；`code/vllm_ascend/` → vLLM-Ascend
   - `code/lmcache/` → 已装的 `lmcache` pip 包；`code/aes_ctr_decrypt_op/` → C extension 工程
