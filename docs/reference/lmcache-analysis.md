@@ -1,6 +1,8 @@
 # LMCache KV Cache 数据传输与管理流程分析
 
-> 基于 LMCache v0.4.2 + LMCache-Ascend v0.4.4.dev0（main），vLLM 0.18.0，Ascend 310P3
+> **历史参考文档**：基于 LMCache v0.4.2 + LMCache-Ascend v0.4.4.dev0（main）、vLLM 0.18.0、Ascend 310P3 编写。
+> 部分版本信息与 310P 路径已过时；当前 910B2 实现以 [`../architecture.md`](../architecture.md) 与
+> [`../implementation.md`](../implementation.md) 为准。
 
 ---
 

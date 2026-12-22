@@ -1,56 +1,88 @@
 # AGENTS.md
 
-AccLLM：Ascend NPU 上 KV Cache 加密卸载。`accllm_package/` 是需**覆盖到外部仓库**的源码包，不是独立可运行工程。
+AccLLM：Ascend 910B2 上 KV Cache 加密卸载（含 Store 加密流水线与加密 token 内容索引）。
+**当前只维护 910B2 实现**；`accllm_package/` 为 310P 历史归档代码，不再开发，910B 代码/脚本不得引用。
 
-## 仓库性质
-- 这是 git 仓库（`main` → `git@github.com:gentleking/npu-secure-kvcache.git`），但无构建/CI/lint/测试框架。
-- **910B2 上的完整实现与复现脚本在 `impl/910b2/`**（基础分支 `feat/910b2-aesctr-aicore`）；先读 `impl/910b2/docs/910b2-implementation.md`。
-- **Store 加密流水线在分支 `feat/910b2-pipelined`**：默认 `ACCLLM_PIPELINE=1`（`=0` 回退旧串行路径），设计/机制/性能对比见 `impl/910b2/docs/910b2-pipeline.md`。
-- **内容索引加密在分支 `feat/910b2-encrypted-content-index`**：随 `ACCLLM_ENCRYPTION=1` 开启；NPU 独立 `K_token` 加密 token_ids + CPU 独立 `K_idx` HMAC-SHA256 计算 64-bit `chunk_hash`；密钥 `ACCLLM_TOKEN_KEY(_FILE)`、`ACCLLM_INDEX_KEY(_FILE)`，详见 `impl/910b2/docs/910b2-content-index.md`。
-- `accllm_package/code/` 按目标仓库路径拆分，须部署到外部仓库才能跑：
-  - `code/lmcache_ascend/` → LMCache-Ascend；`code/vllm_ascend/` → vLLM-Ascend
-  - `code/lmcache/` → 已装的 `lmcache` pip 包；`code/aes_ctr_decrypt_op/` → C extension 工程
-- 发行包 `accllm_package_310p_to_910b.tar.gz` 被 `.gitignore` 忽略，以 `accllm_package/` 为准。
-- 审查"改了哪些"看 `code/patches/*.diff`；代码与 docs 冲突以 `code/` 为准（`crypto/__init__.py` docstring 已过时，实际是自定义 NPU 算子）。
+## 仓库性质与文档
+- git 仓库：`git@github.com:gentleking/npu-secure-kvcache.git`；当前开发分支 `archi/acllm-910b2-archi`；无 CI/lint/测试框架。
+- 文档统一在 `docs/`：
+  - [`docs/architecture.md`](docs/architecture.md)：架构/数据流/流水线/内容索引/安全元数据/限制
+  - [`docs/implementation.md`](docs/implementation.md)：环境/部署/算子安装/排障
+  - [`docs/testing.md`](docs/testing.md)：测试/性能结果
+  - [`docs/reference/lmcache-analysis.md`](docs/reference/lmcache-analysis.md)：LMCache 流程参考
+- 910B 代码全部在 `impl/910b2/`：
+  - `lmcache_ascend_overlay/` → 覆盖到 `/workspace/LMCache-Ascend/`
+  - `code/aes_ctr_decrypt_op/` → C 扩展源码（独立维护，不引用 `accllm_package`）
+  - `patches/` → 相对 LMCache-Ascend `dsv4_support_045`(bbcdf0e) 的增量 diff
+  - `scripts/` / `tests/` → 安装、部署、验证、基准
+- `aclllm_package/` 仅保留 310P 历史代码归档（见其 README），不再新增/修改功能。
 
 ## 本机环境（已核验）
-- **2× Ascend 910B2**，CANN 8.5.1；`npu-smi` 需 `LD_LIBRARY_PATH` 指向 `/usr/local/Ascend/driver/lib64/{common,driver}`。
-- Python 3.11.14：`/usr/local/python3.11.14/bin/python3`；torch 2.9.0+cpu、torch_npu 2.9.0。**import torch_npu 前必须 `source /usr/local/Ascend/cann-8.5.1/set_env.sh`**，否则 `libhccl.so`/`libascend_hal.so` 报错。
-- vLLM 0.19.1 + vLLM-Ascend 0.19.1rc1，均 editable，源码 `/vllm-workspace/{vllm,vllm-ascend}`。
-- 自定义 AES 算子**已编译部署**（910b kernel + `libcust_opapi.so` + `aclnn_aes_ctr_decrypt.h`，位于 `opp/vendors/custom_aes_ctr/`）；算子源码 `/root/operator/npu_aes_ctr_operator`。**本机无需重编算子**。
-- 本机已按 `impl/910b2` 安装并跑通：`lmcache` 0.4.5、LMCache-Ascend(dsv4)、C 扩展、Qwen2.5-7B。**跑 vLLM 前还需** `source nnal/atb/set_env.sh`、`source vllm-ascend/_cann_ops_custom/vendors/vllm-ascend/bin/set_env.bash`，并把 `cann/aarch64-linux/bin`、`cann/aarch64-linux/ccec_compiler/bin` 加入 PATH（Triton 需要，详见 `impl/910b2/docs`）。
+- **2× Ascend 910B2**（物理卡号以 `npu-smi info` 为准；脚本用逻辑设备号 `--device 0/1` 即 `ASCEND_RT_VISIBLE_DEVICES`）。
+- CANN 8.5.1；`npu-smi` 需 `LD_LIBRARY_PATH` 指向 `/usr/local/Ascend/driver/lib64/{common,driver}`。
+- Python 3.11.14：`/usr/local/python3.11.14/bin/python3`；torch 2.9.0+cpu、torch_npu 2.9.0。
+- import torch_npu 前必须 `source /usr/local/Ascend/cann-8.5.1/set_env.sh`，否则 `libhccl.so`/`libascend_hal.so` 报错。
+- vLLM 0.19.1 + vLLM-Ascend 0.19.1rc1（editable，`/vllm-workspace/{vllm,vllm-ascend}`）。
+- 自定义 AES 算子已编译部署：`/usr/local/Ascend/cann-8.5.1/opp/vendors/custom_aes_ctr/`
+  （ascend910b kernel + `libcust_opapi.so` + `aclnn_aes_ctr_decrypt.h`）；算子源码 `/root/npu_aes_ctr_operator`。
+  本机无需重编算子；C 扩展由 `impl/910b2/scripts/build_c_extension.sh` 编译并修复 SONAME 冲突。
+- 本机已安装并跑通：`lmcache` 0.4.5、LMCache-Ascend（dsv4，`/workspace/LMCache-Ascend`）、
+  C 扩展（`/workspace/kvcache-dev/aes_ctr_decrypt_op`）、Qwen2.5-7B（`/workspace/models/Qwen2.5-7B-Instruct`）。
+- 跑 vLLM 前需 `source impl/910b2/scripts/env.sh`（内含 CANN/ATB/vllm-ascend 自定义算子 set_env、
+  PATH 加 `cann/aarch64-linux/bin` 与 `cann/aarch64-linux/ccec_compiler/bin`、LD_LIBRARY_PATH 等）。
 
-## 版本选型（别克隆错分支）
-- AccLLM 用进程内 `LMCacheAscendConnectorV1Dynamic`，只存在于 LMCache-Ascend 分支 **`dsv4_support_045`**。
-- `main` 已改成 MP 模式（`LMCacheMPConnector`），**不兼容** AccLLM 的 in-process connector。
-- 官方配对：`dsv4_support_045` ↔ **LMCache 0.4.5** ↔ vLLM ≥0.14（本机 0.19.1 满足）；回退 lmcache 0.4.4。
-- dsv4 的 `npu_connectors.py` 是 2815 行（AccLLM 补丁基于 1989 行旧文件）→ **移植加密逻辑，禁止整文件覆盖**。
-- lmcache 0.4.5 依赖含 `cufile-python`/`cupy-cuda13x`/`nixl-cu13`（CUDA 专用，NPU 装不上）→ 用 `--no-deps` 装本体再手动补纯 Python 依赖。
+## 版本选型
+- AccLLM 使用进程内 `LMCacheAscendConnectorV1Dynamic`，只存在于 LMCache-Ascend 分支
+  **`dsv4_support_045`**（commit `bbcdf0e`，配合 LMCache 0.4.5 ↔ vLLM ≥0.14）。
+- `main` 已改为 MP 模式（`LMCacheMPConnector`），不兼容。
+- dsv4 的 `npu_connectors.py` 是 2815 行；910B 使用 `impl/910b2/lmcache_ascend_overlay/` 完整文件覆盖，
+  修改后同步更新 `impl/910b2/patches/lmcache_ascend_connector_910b.patch`。
+- `lmcache` 依赖含 CUDA 专用包（`cufile-python`/`cupy-cuda13x`/`nixl-cu13`）→
+  `NO_CUDA_EXT=1 --no-deps` 安装再补纯 Python 依赖。
 
-## 部署路径（与硬编码匹配）
-`crypto/aes_ctr.py` 和 `code/tests/*.py` 硬编码 `/workspace/LMCache-Ascend`、`/workspace/kvcache-dev/aes_ctr_decrypt_op`、`custom_aes_ctr/op_api/lib`。把代码部署到这些路径即可直接运行；否则先改路径。
-
-## 310P vs 910B
-- `is_310p()` 决定走向：910B 返回 False → 走通用 `from_gpu()/to_gpu()`，**不用** `*_310p` 方法及其 stream/slot_mapping 修复。
-- 910B 只用通用 `multi_layer_kv_transfer`，加密内建生效；**只改通用 `to_gpu/from_gpu`**。
-- `vllm_ascend/_310p/model_runner_310p.py` 补丁**仅 310P 适用**，910B 不用。
-
-## 关键开关（易错）
-- `ACCLLM_ENCRYPTION=1` 开加密，import 时读一次，改后必须重启进程。
-- `PYTHONHASHSEED=0` 必须在 import 任何模块前设置，否则多进程 hash 不一致、缓存永不命中。
-- 端到端必须 `enable_prefix_caching=False`，否则前缀缓存截走请求、加密 store/load 不触发。
-- 算子要求数据 ≥128 个 float16 元素（256B / 2 tiles），更小 chunk 失败。
+## 当前功能与关键开关
+- `ACCLLM_ENCRYPTION=1`：同时开启 KV 加密（Layer 2）+ Store 流水线 + 内容索引（Layer 3 混合方案）；
+  在 import 时读取，修改后必须重启进程。
+- `ACCLLM_PIPELINE=1`（默认）/`=0`：Store 双缓冲流水线开关；`ACCLLM_PIPELINE_DEPTH=2`。
+  仅对加密开启、chunk 数 ≥2、标准 flat 单组 `KV_2LTD`/`KV_MLA_FMT` 生效；单 chunk/其他格式回退旧路径。
+- `ACCLLM_TOKEN_KEY` / `ACCLLM_TOKEN_KEY_FILE`：`K_token`（16B hex，内容索引 token 加密，NPU 侧）；
+- `ACCLLM_INDEX_KEY` / `ACCLLM_INDEX_KEY_FILE`：`K_idx`（32B hex，CPU HMAC 内容索引）；
+  `K_token`/`K_idx`/`K_kv` 独立；多 worker/多卡/远程缓存需共享同一组 keys 否则缓存 miss；
+  未配置时进程内随机生成并 warning（仅单进程测试有效）。
+- `ACCLLM_ENCRYPTION=0` 时保持原 LMCache builtin hash 路径，`PYTHONHASHSEED=0` 需在 import 前设置；
+  开启内容索引时 `NONE_HASH` 由 `K_idx` 确定性派生，不依赖 `PYTHONHASHSEED`。
+- 端到端必须 `enable_prefix_caching=False`，否则 vLLM 前缀缓存截走请求、无 LMCache store/load。
+- 自定义 AES 算子要求输入 ≥256B（128 fp16 元素）；内容索引 token 加密已做确定性 pad。
 
 ## 构建与验证
-- 环境前置：`source /usr/local/Ascend/cann-8.5.1/set_env.sh` 并 `export LD_LIBRARY_PATH=/usr/local/Ascend/cann-8.5.1/opp/vendors/custom_aes_ctr/op_api/lib:$LD_LIBRARY_PATH`。
-- 编译 C extension（在 `/workspace/kvcache-dev/aes_ctr_decrypt_op`）：
-  ```
-  python setup.py build_ext --build-lib=.
-  cp aes_ctr_decrypt_op/_C.cpython-311-aarch64-linux-gnu.so .
-  ```
-- 验证顺序：`test_aes_ctr_decrypt.py`（算子）→ `test_aes_ctr.py`（crypto 4/4）→ `accllm-kvmonitor-verify.py`（字节差异>10%）→ `accllm-kvmonitor-e2e.py`（plain 与 `ACCLLM_ENCRYPTION=1`）→ `accllm-benchmark.py`。
+```bash
+source impl/910b2/scripts/env.sh
+bash impl/910b2/scripts/build_c_extension.sh
+cp -r impl/910b2/lmcache_ascend_overlay/lmcache_ascend /workspace/LMCache-Ascend/
+bash impl/910b2/scripts/run_verify.sh
+bash impl/910b2/scripts/run_pipeline_tests.sh
+bash impl/910b2/scripts/run_content_index_tests.sh
+DEVICE=0 MAX_TOKENS=24 bash impl/910b2/scripts/run_content_index_e2e.sh
+bash impl/910b2/scripts/run_pipeline_bench.sh
+bash impl/910b2/scripts/run_content_index_bench.sh
+```
+- 当前脚本/测试源码都在 `impl/910b2/scripts/` 与 `impl/910b2/tests/`；
+  `impl/910b2` 下不应出现对 `accllm_package/` 的引用。
 
-## 已知问题
-- 脚本用逻辑设备号 `--device 0/1`（`ASCEND_RT_VISIBLE_DEVICES`）；物理卡是 NPU 1/5。
-- `from_gpu_310p()` 非加密分支可能间歇 `Unable to retrieve device ptr ... host registered pointer`（仅 310P，LMCache 会跳过该次 store）。
-- `torch.npu.randint` 在 torch_npu 2.9.0 不存在，密钥用 `np.random.randint` 生成后转 NPU tensor。
+## 关键路径 / 硬编码
+- 部署路径：`/workspace/LMCache-Ascend`、`/workspace/kvcache-dev/aes_ctr_decrypt_op`、
+  `/usr/local/Ascend/cann-8.5.1/opp/vendors/custom_aes_ctr/op_api/lib`。
+- `impl/910b2/lmcache_ascend_overlay/` 覆盖文件：
+  `__init__.py`、`v1/crypto/*`、`v1/npu_connector/npu_connectors.py`。
+- 若部署到其他路径需同步修改 `crypto/aes_ctr.py` 中 `_op_dir` 与测试脚本硬编码路径。
+
+## 已知问题/限制
+- 310P 不再维护（`aclllm_package/` 仅归档；上游继承的 `is_310p()` 兼容分支保留但非目标）。
+- `K_kv` 当前每 connector 随机生成（用 numpy 生成后转 NPU），多卡/重启密钥同步待完善；
+  `K_token`/`K_idx` 原型经 env/文件配置，生产应由 KMS/TEE/NPU 安全注入。
+- `K_kv`/`K_token` 复用固定 IV=0 的 AES-CTR 算子存在 keystream 复用/确定性加密泄漏限制；
+  后续可用 NPU `TokenHash` 算子/接口（`content_index.py` 的 `TokenHashProvider` 占位）改进。
+- Layer 1 未解决：vLLM CPU 侧 `token_ids`/prompt 仍为明文。
+- 当前 KV 密文无 MAC/完整性认证；开启内容索引后旧缓存 key 不兼容，需清空或新 namespace。
+- 自定义算子 `test_aes_ctr_decrypt.py` 的极小 2D 输入会触发 blockDim=1 内核异常，
+  不代表真实路径；真实验证用 1D key `[16]` + 大 KV chunk。

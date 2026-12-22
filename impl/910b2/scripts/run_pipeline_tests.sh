@@ -12,7 +12,7 @@ echo "===== test_pipeline_store.py ====="
 $PY "$REPO_ROOT/impl/910b2/tests/test_pipeline_store.py"
 
 echo "===== test_aes_ctr.py (existing crypto regression) ====="
-$PY "$REPO_ROOT/accllm_package/code/tests/test_aes_ctr.py"
+$PY "$REPO_ROOT/impl/910b2/tests/test_aes_ctr.py"
 
 echo "===== accllm-kvmonitor-verify.py ====="
-$PY "$REPO_ROOT/accllm_package/code/tests/accllm-kvmonitor-verify.py"
+$PY "$REPO_ROOT/impl/910b2/tests/accllm-kvmonitor-verify.py"

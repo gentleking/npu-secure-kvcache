@@ -6,7 +6,7 @@ REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 
 mkdir -p /workspace/kvcache-dev
 rm -rf /workspace/kvcache-dev/aes_ctr_decrypt_op
-cp -r "$REPO_ROOT/accllm_package/code/aes_ctr_decrypt_op" /workspace/kvcache-dev/
+cp -r "$REPO_ROOT/impl/910b2/code/aes_ctr_decrypt_op" /workspace/kvcache-dev/
 
 cd /workspace/kvcache-dev/aes_ctr_decrypt_op
 $PY setup.py build_ext --build-lib=.

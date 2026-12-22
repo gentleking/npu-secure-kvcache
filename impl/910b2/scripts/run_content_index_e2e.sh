@@ -9,7 +9,7 @@ DEVICE=${DEVICE:-0}
 CHUNK=${CHUNK:-128}
 MAX_TOKENS=${MAX_TOKENS:-24}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-1024}
-E2E="$REPO_ROOT/accllm_package/code/tests/accllm-kvmonitor-e2e.py"
+E2E="$REPO_ROOT/impl/910b2/tests/accllm-kvmonitor-e2e.py"
 export ACCLLM_TOKEN_KEY=${ACCLLM_TOKEN_KEY:-00112233445566778899aabbccddeeff}
 export ACCLLM_INDEX_KEY=${ACCLLM_INDEX_KEY:-ffeeddccbbaa9988776655443322110000112233445566778899aabbccddeeff}
 cd /workspace/kvcache-dev

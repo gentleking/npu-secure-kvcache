@@ -8,9 +8,9 @@ DEVICE=${DEVICE:-0}
 cd /workspace/kvcache-dev
 
 echo "========== PLAIN (ACCLLM_ENCRYPTION=0) =========="
-ACCLLM_ENCRYPTION=0 $PY "$REPO_ROOT/accllm_package/code/tests/accllm-kvmonitor-e2e.py" \
+ACCLLM_ENCRYPTION=0 $PY "$REPO_ROOT/impl/910b2/tests/accllm-kvmonitor-e2e.py" \
   --model "$MODEL" --device "$DEVICE" --max-model-len 1024 --max-tokens 24
 
 echo "========== ENCRYPTED (ACCLLM_ENCRYPTION=1) =========="
-ACCLLM_ENCRYPTION=1 $PY "$REPO_ROOT/accllm_package/code/tests/accllm-kvmonitor-e2e.py" \
+ACCLLM_ENCRYPTION=1 $PY "$REPO_ROOT/impl/910b2/tests/accllm-kvmonitor-e2e.py" \
   --model "$MODEL" --device "$DEVICE" --max-model-len 1024 --max-tokens 24

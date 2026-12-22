@@ -12,7 +12,7 @@ DEVICE=${DEVICE:-0}
 CHUNK=${CHUNK:-128}
 MAX_TOKENS=${MAX_TOKENS:-24}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-1024}
-E2E="$REPO_ROOT/accllm_package/code/tests/accllm-kvmonitor-e2e.py"
+E2E="$REPO_ROOT/impl/910b2/tests/accllm-kvmonitor-e2e.py"
 cd /workspace/kvcache-dev
 
 echo "========== PLAIN (ACCLLM_ENCRYPTION=0, CHUNK=$CHUNK) =========="
