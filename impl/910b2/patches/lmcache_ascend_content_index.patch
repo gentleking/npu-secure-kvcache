@@ -1,0 +1,61 @@
+# AccLLM Layer 3 content index patch onto LMCache-Ascend dsv4_support_045 (base commit bbcdf0e)
+# Apply with: git apply patches/lmcache_ascend_content_index.patch
+
+diff --git a/lmcache_ascend/__init__.py b/lmcache_ascend/__init__.py
+index 1f3dd65..5988518 100644
+--- a/lmcache_ascend/__init__.py
++++ b/lmcache_ascend/__init__.py
+@@ -886,6 +886,45 @@ def _patch_hash_token():
+     )
+ 
+ 
++def _patch_content_index():
++    """AccLLM Layer 3 content index (enabled with ACCLLM_ENCRYPTION=1).
++
++    NPU 用独立 K_token 确定性加密 token_ids 得到密文 C，CPU 用独立 K_idx
++    对 C + prefix_hash + extra_keys 计算 HMAC-SHA256 得到 64-bit chunk_hash。
++    """
++    import os
++
++    if os.environ.get("ACCLLM_ENCRYPTION", "0") != "1":
++        return
++
++    # Third Party
++    import lmcache.v1.token_database as token_database
++
++    # First Party
++    from lmcache_ascend.v1.crypto import content_index
++
++    if not content_index.is_enabled():
++        return
++    if getattr(token_database.TokenDatabase, "_acc_content_index_patched", False):
++        return
++
++    def _acc_hash_tokens(self, tokens, prefix_hash=None, extra_keys=None):
++        return content_index.hash_token_chunk(tokens, prefix_hash, extra_keys)
++
++    def _acc_get_init_hash(self):
++        return content_index.initial_prefix_hash()
++
++    token_database.TokenDatabase._hash_tokens = _acc_hash_tokens
++    token_database.TokenDatabase._acc_content_index_patched = True
++    token_database.ChunkedTokenDatabase._get_init_hash = _acc_get_init_hash
++    token_database.ChunkedTokenDatabase._acc_content_index_patched = True
++    logger = content_index.logger
++    logger.info(
++        "AccLLM content index enabled: NPU token_ids encryption (K_token) + "
++        "CPU HMAC-SHA256 (K_idx), hash_bits=64"
++    )
++
++
+ def _patch_lookup_client():
+     # Third Party
+     import lmcache.v1.lookup_client.lmcache_lookup_client as lmc_lookup_client
+@@ -1192,6 +1231,7 @@ if not LMCACHE_ASCEND_PATCHED:
+         _patch_gpu_connector()
+ 
+     _patch_hash_token()
++    _patch_content_index()
+     _patch_metadata_get_shapes()
+ 
+     _patch_cachegen()

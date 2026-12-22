@@ -316,7 +316,11 @@ store 流水线时序，以及密钥/安全元数据在 NPU 侧与 CPU 侧的分
 
 ### 9.4 内容索引与缓存查找数据流
 
-#### 当前实现（Layer 3 尚未实现）
+> 注：本节末的 Layer 3 目标设计指 `K_idx`/salt 完全留在 NPU 的方案；
+> `feat/910b2-encrypted-content-index` 另实现了“`K_token` 留 NPU 加密 token_ids + `K_idx` 在
+> CPU 做 HMAC”的混合方案，见第 10 节与 `910b2-content-index.md`。
+
+#### 原 LMCache 实现（未启用内容索引/`ACCLLM_ENCRYPTION=0`）
 
 ```text
 [CPU] vLLM Request / prompt tokens（明文 token_ids）
@@ -417,9 +421,9 @@ slot 映射：chunk0=slot0, chunk1=slot1, chunk2=slot0（先 wait copy_done(slot
 | 元数据 / 密钥 | 作用 | 产生 / 保存位置 | 使用组件 | 必须 NPU？ | 可到 CPU？ | 当前状态 |
 |---|---|---|---|---|---|---|
 | `K_kv`（16B AES-128） | KV Cache AES-CTR 加/解密 | NPU tensor（`connector._encryption_key`） | `aes_ctr_decrypt_op` / `aclnnAesCtrDecrypt` | **是，绝不能到 CPU** | 否 | 当前 `numpy` 生成后转 NPU；每 connector 随机，多卡未同步 |
-| `K_idx` / token hash salt | 计算 `chunk_hash` 的 keyed hash | NPU（Layer 3 目标） | NPU token-hash op | **是（安全方案）** | 否（若下发则 Layer 3 失效） | 未实现 |
+| `K_idx` / token hash salt | 计算 `chunk_hash` 的 keyed hash | 纯 NPU 方案在 NPU；当前混合方案（第 10 节）中 `K_idx` 在 CPU，另有独立 `K_token` 在 NPU | TokenDatabase / content_index | 纯 NPU 方案：是；混合方案：`K_token` 是 | 混合方案：`K_idx` 可到 CPU（Layer 3 降级为基于加密 token 的索引） | 混合方案已实现；纯 NPU 方案未实现 |
 | `IV / counter` | AES-CTR 防 keystream 复用 | NPU kernel 内部（当前固定 0） | AES 算子 | 应以 NPU 生成/控制为主 | 唯一且非秘密的 nonce 可随密文放 CPU | 当前固定 IV=0，属于已知安全问题 |
-| `chunk_hash` | 内容索引 / CacheEngineKey | 由 token hash 派生；当前 CPU 计算 | TokenDatabase、CacheEngineKey、StorageManager | 否（结果必须给 host） | **必须到 CPU** | 当前 CPU 无密钥 builtin hash，可字典攻击；目标由 NPU keyed hash 返回 |
+| `chunk_hash` | 内容索引 / CacheEngineKey | 由 token hash 派生；当前 CPU 计算 | TokenDatabase、CacheEngineKey、StorageManager | 否（结果必须给 host） | **必须到 CPU** | 默认关闭时仍为无密钥 builtin hash；`ACCLLM_ENCRYPTION=1` 走第 10 节加密 token + HMAC 方案 |
 | `CacheEngineKey` 字段 | 缓存寻址：`model_name/world_size/worker_id/chunk_hash/dtype/tags/request_configs` | CPU 内存 / CacheEngineKey | LMCache Lookup / StorageManager / 后端 | 否 | **可以且必须**（索引需要） | 已实现；不含密钥 |
 | `token_ids` / prompt | 生成 token hash、请求语义 | vLLM Request（CPU） | Scheduler、Tokenizer、TokenDatabase | 理想 TEE 下不应长期留 CPU | 当前在 CPU；需 H2D 给 NPU hash | Layer 1 未解决 |
 | `slot_mapping` / `block_table` | token → paged KV slot 映射 | vLLM/adapter（CPU → NPU tensor） | Connector、`multi_layer_kv_transfer` | 否（CPU 生成，NPU 使用） | 可以 | 已实现 |
@@ -436,3 +440,27 @@ slot 映射：chunk0=slot0, chunk1=slot1, chunk2=slot0（先 wait copy_done(slot
 - **必须传给 CPU**：`chunk_hash`（索引结果，不是索引密钥）、`CacheEngineKey`/storage metadata、密文 KV chunk。
 - **可以传 CPU 的非秘密运行时元数据**：`slot_mapping`、shape/dtype/layout、KV pointer 表、model/worker/dtype/tags、未来的唯一 nonce/key_id/integrity tag。
 - **当前仍在 CPU 但有风险、需要 Layer 1/3 解决**：明文 `token_ids`/prompt；无密钥 `chunk_hash`；`_init_encryption_key` 在 CPU 用 numpy 生成密钥的过渡实现；当前 AES-CTR 无完整性认证且固定 IV。
+
+---
+
+## 10. 内容索引加密（`feat/910b2-encrypted-content-index`）
+
+在 `feat/910b2-pipelined` 基础上新增分支 `feat/910b2-encrypted-content-index`，实现 Layer 3
+内容索引保护：`ACCLLM_ENCRYPTION=1` 时自动启用。
+
+- 方案：**NPU 用独立 `K_token` 确定性加密 token_ids 得到密文字节 `C`；CPU 用独立 `K_idx` 对
+  `C || prefix_hash || extra_keys` 计算 HMAC-SHA256，取前 8 字节作为 64-bit `chunk_hash`**；
+  `K_kv` 仍为 KV Cache AES-CTR 密钥，三把密钥职责分离。
+- 兼容：`chunk_hash` 为 64-bit int，`CacheEngineKey`/`chunk_hash_hex` 结构不变；
+  `ACCLLM_ENCRYPTION=0` 完全保留原 LMCache builtin hash 路径。
+- 密钥配置：`ACCLLM_TOKEN_KEY`/`ACCLLM_TOKEN_KEY_FILE`（16B hex）、
+  `ACCLLM_INDEX_KEY`/`ACCLLM_INDEX_KEY_FILE`（32B hex）；未配置时原型随机生成并 warning
+  （仅单进程有效；多进程需共享同一组 key）。
+- 备注：NPU 侧可提供计算哈希的算子/接口（`TokenHash` / `aclnnTokenHash*`；输入 token/prefix/
+  metadata + key/key slot，输出 chunk_hash）作为后续替换后端，当前代码以
+  `TokenHashProvider` 占位并在 `content_index.py` 文档中说明。
+- 完整方案/接口/测试/性能/限制见 [`910b2-content-index.md`](910b2-content-index.md)。
+- 实测：内容索引单测 **6/6**；多 chunk e2e plain 与 encrypted+content index+pipeline 均通过、
+  输出 6/6 一致、日志出现 `AccLLM content index enabled ... hash_bits=64`；256-token chunk
+  内容索引耗时 **0.411 ms**（NPU token 加密 0.391 ms + CPU HMAC 0.011 ms），4 chunks
+  前缀链 **1.642 ms**。
