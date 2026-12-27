@@ -86,7 +86,7 @@ def make_env(
             "PYTHONHASHSEED": "0",
             "ASCEND_RT_VISIBLE_DEVICES": device,
             "LMCACHE_LOCAL_CPU": "True",
-            "LMCACHE_MAX_LOCAL_CPU_SIZE": "5.0",
+            "LMCACHE_MAX_LOCAL_CPU_SIZE": "20.0",
             "LMCACHE_LOCAL_DISK": "",
             "LMCACHE_MAX_LOCAL_DISK_SIZE": "0",
             "LMCACHE_CHUNK_SIZE": str(chunk_size),

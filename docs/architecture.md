@@ -402,6 +402,23 @@ host 不等待设备，继续提交下一 chunk；末尾 `copy_stream.synchroniz
   `ordering_event` 保证读取 KV 前 forward 完成；
 - 最终同步不可省：`storage_manager.batched_put` 在返回后直接使用 CPU 密文。
 
+### 6.6 AI-Core 调度与加解密干扰（实测摘要）
+
+详见 [`ai_core_scheduling.md`](ai_core_scheduling.md)。核心结论：
+
+- 无加密时 7B 推理模型 kernel 集中在单 stream，B0 trace 中 kernel busy 仅 444ms/1191ms（37%），存在大量
+  host/同步气泡，但高并发时模型对 AIV 资源仍有强需求；
+- 48 AIV AES 与模型并发时（合成干扰）w3 c32 推理 outTPS 264.9→122.9（-54%）、TPOT 70→153ms；trace
+  显示 AES 与模型 kernel 重叠 97.4%，模型 kernel busy 444→738ms（+66%）；
+- Store pipeline 只重叠 AES 与 1.9ms/chunk D2H，无法隐藏 19ms AES 或在请求间重叠，在线负载上
+  加密使 TTFT 增 +14%~+285%、吞吐最高降 -58%；load 解密同步在关键路径（retrieve cost 2.6→42ms）；
+- 优化：AES host tiling 支持 `ACCLLM_AES_MAX_BLOCKS` 限制 AIV 核数（默认未设置=48）；cap=24 时合成
+  干扰 outTPS 恢复至 249（-6%），AES 吞吐约降半；`LMCACHE_STORE_ASYNC=1` + cap24 使 w3 unique c32
+  TTFT 1863→1024ms、outTPS 139→211（接近 plain B1 212），但 cap24 同时限制 load 会劣化 w2 shared c32；
+  因此需要 load/store 分级预算（当前受 Nnopbase shape-keyed tiling cache 限制，运行时改 env 不生效，
+  需算子增加 per-call attr/变体）。异步 store 并发调用 ACLNN 会 segfault，已通过 `_AES_OP_LOCK` 修复；
+  stream priority 环境变量已提供接口但本机实测无明显收益。
+
 ---
 
 ## 7. 内容索引实现
@@ -525,3 +542,10 @@ CPU：C + prefix_hash(8B) + extra_keys + token_count + K_idx
 13. **KV 完整性**：当前 KV 密文无 MAC/完整性认证；未来可加 AEAD/独立 MAC tag。
 14. **`K_kv` 生成与同步**：`_init_encryption_key` 目前用 `numpy` 在 CPU 生成随机数后转 NPU，
     每 connector 随机、多卡未同步，严格“密钥不出 NPU”和多卡共享需后续 KMS/TEE/密钥派生改进。
+15. **AI-Core 干扰与加密关键路径**：默认同步 store 会使 AES（~19ms/14MB chunk，48 AIV）串行阻塞
+    请求/worker，并与模型抢占 AIV；`ACCLLM_PIPELINE` 只重叠 D2H（~1.9ms），不能隐藏 AES。
+    可调 `ACCLLM_AES_MAX_BLOCKS`（需配合重编/安装自定义算子，默认 48）限制核数；但静态 cap 同时影响
+    load，load/store 分级预算需扩展算子 tiling 接口（当前 Nnopbase 按 shape 缓存 tiling，运行时改 env 无效）。
+16. **异步 store 线程安全/内存**：`LMCACHE_STORE_ASYNC=1` 时后台线程与主线程并发调用 ACLNN AES
+    算子必须经 `aes_ctr.py` 的 `_AES_OP_LOCK` 串行化（已修复并加回归测试）；无界异步队列需限制
+    `LMCACHE_MAX_LOCAL_CPU_SIZE`/队列长度避免主机内存膨胀。

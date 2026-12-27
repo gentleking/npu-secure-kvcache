@@ -1,0 +1,47 @@
+{
+  "B1_lmcache_plain": {
+    "stored_count": 664,
+    "stored_median_ms": 3.51305,
+    "stored_p95_ms": 61.3538,
+    "retrieved_count": 1556,
+    "retrieved_median_ms": 2.6135,
+    "retrieved_p95_ms": 17.681,
+    "alloc_failures": 843
+  },
+  "E0_encrypted_legacy": {
+    "stored_count": 664,
+    "stored_median_ms": 43.09245,
+    "stored_p95_ms": 112.0787,
+    "retrieved_count": 1556,
+    "retrieved_median_ms": 42.1737,
+    "retrieved_p95_ms": 57.6844,
+    "alloc_failures": 843
+  },
+  "E1_encrypted_pipeline": {
+    "stored_count": 664,
+    "stored_median_ms": 41.478750000000005,
+    "stored_p95_ms": 98.0879,
+    "retrieved_count": 1556,
+    "retrieved_median_ms": 42.20815,
+    "retrieved_p95_ms": 57.9459,
+    "alloc_failures": 843
+  },
+  "E1_async_cap48": {
+    "stored_count": 229,
+    "stored_median_ms": 52.9288,
+    "stored_p95_ms": 153.6129,
+    "retrieved_count": 179,
+    "retrieved_median_ms": 42.0737,
+    "retrieved_p95_ms": 58.4927,
+    "alloc_failures": 0
+  },
+  "E1_async_cap24_static": {
+    "stored_count": 191,
+    "stored_median_ms": 80.9151,
+    "stored_p95_ms": 170.6028,
+    "retrieved_count": 170,
+    "retrieved_median_ms": 80.3313,
+    "retrieved_p95_ms": 98.3343,
+    "alloc_failures": 0
+  }
+}

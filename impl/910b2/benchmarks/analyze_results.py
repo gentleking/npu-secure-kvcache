@@ -121,18 +121,30 @@ def main() -> int:
         for ml, agg in sorted(modes.items()):
             clean = {k: v for k, v in agg.items() if k != "output_hash_sets"}
             summary["by_workload"][work][ml] = clean
-        # check output consistency across modes for this workload
+        # check output consistency across modes for this workload.
+        # B0 (no LMCache) can differ by batching nondeterminism; compare
+        # LMCache modes separately as plain-vs-encrypted correctness check.
         hashes = {}
         for ml, agg in modes.items():
-            # compare first and all repeats sets
             hashes[ml] = agg["output_hash_sets"]
-        consistent = True
-        ref_ml = sorted(hashes)[0]
-        for ml in sorted(hashes)[1:]:
-            a, b = hashes[ref_ml], hashes[ml]
-            if len(a) != len(b) or any(x != y for x, y in zip(a, b)):
-                consistent = False
-        summary["by_workload"][work]["_outputs_consistent"] = consistent
+
+        def _consistent(labels: list[str]) -> bool:
+            if len(labels) < 2:
+                return True
+            ref = hashes[labels[0]]
+            for ml in labels[1:]:
+                other = hashes[ml]
+                if len(ref) != len(other):
+                    return False
+                for a, b in zip(ref, other):
+                    if a != b:
+                        return False
+            return True
+
+        all_ml = sorted(hashes)
+        lmc_ml = [m for m in all_ml if m != "B0_vllm_only"]
+        summary["by_workload"][work]["_outputs_consistent_lmcache"] = _consistent(lmc_ml)
+        summary["by_workload"][work]["_outputs_consistent_all"] = _consistent(all_ml)
 
     outdir = Path(args.outdir) if args.outdir else None
     if outdir:
@@ -162,7 +174,12 @@ def main() -> int:
                 f"{f('duration'):>7} {f('aicore_pct_mean'):>6} "
                 f"{f('aicore_pct_max'):>6} {f('hbm_used_mb_max'):>8}"
             )
-        print("  outputs_consistent:", data.get("_outputs_consistent"))
+        print(
+            "  outputs_consistent(lmcache):",
+            data.get("_outputs_consistent_lmcache"),
+            "all:",
+            data.get("_outputs_consistent_all"),
+        )
     return 0
 
 

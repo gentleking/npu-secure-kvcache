@@ -11,6 +11,9 @@ $PY "$REPO_ROOT/impl/910b2/tests/test_content_index.py"
 echo "===== test_aes_ctr_async.py ====="
 $PY "$REPO_ROOT/impl/910b2/tests/test_aes_ctr_async.py"
 
+echo "===== test_aes_ctr_concurrent.py ====="
+$PY "$REPO_ROOT/impl/910b2/tests/test_aes_ctr_concurrent.py"
+
 echo "===== test_pipeline_store.py ====="
 $PY "$REPO_ROOT/impl/910b2/tests/test_pipeline_store.py"
 

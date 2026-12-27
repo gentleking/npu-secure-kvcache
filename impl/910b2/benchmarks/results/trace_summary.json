@@ -1,0 +1,307 @@
+[
+  {
+    "trace": "/workspace/kvcache-dev/benchmark_results/ai_core_scheduling/profiling_b0/b0_chrome_trace.json",
+    "npu_events": 7399,
+    "timeline_span_ms": 1191.0175,
+    "npu_streams": {
+      "47": 7347,
+      "44": 52
+    },
+    "model_kernel_count": 6739,
+    "model_streams": {
+      "47": 6739
+    },
+    "model_busy_ms": 444.164,
+    "model_busy_ratio": 0.37292818955221063,
+    "aes_kernel_count": 0,
+    "aes_big_kernel_count": 0,
+    "aes_small_kernel_count": 0,
+    "aes_big_dur": {},
+    "aes_small_dur": {},
+    "aes_big_streams": {},
+    "aes_big_busy_ms": 0.0,
+    "aes_big_first_start_ms": 0.0,
+    "aes_big_last_end_ms": 0.0,
+    "aes_big_model_overlap_ms": 0.0,
+    "aes_big_overlap_ratio_of_aes": 0.0,
+    "aes_big_kernels_overlapping_model": 0,
+    "top_model_kernels": [
+      {
+        "name": "aclnnInplaceCopy_SliceAiCore_Slice",
+        "count": 1376,
+        "dur_median_us": 2.24,
+        "dur_total_us": 3975.71999999994
+      },
+      {
+        "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+        "count": 1276,
+        "dur_median_us": 129.06,
+        "dur_total_us": 172009.3799999999
+      },
+      {
+        "name": "AddRmsNormBias",
+        "count": 896,
+        "dur_median_us": 3.58,
+        "dur_total_us": 9998.540000000026
+      },
+      {
+        "name": "aclnnAddmm_CastAiCore_Cast",
+        "count": 448,
+        "dur_median_us": 1.94,
+        "dur_total_us": 871.9999999999997
+      },
+      {
+        "name": "_triton_rope",
+        "count": 448,
+        "dur_median_us": 3.58,
+        "dur_total_us": 4776.920000000004
+      },
+      {
+        "name": "ReshapeAndCacheNdKernel",
+        "count": 448,
+        "dur_median_us": 2.96,
+        "dur_total_us": 2077.74
+      },
+      {
+        "name": "FusedInferAttentionScore",
+        "count": 448,
+        "dur_median_us": 36.9,
+        "dur_total_us": 26749.179999999957
+      },
+      {
+        "name": "SwiGlu",
+        "count": 448,
+        "dur_median_us": 10.76,
+        "dur_total_us": 16302.760000000015
+      },
+      {
+        "name": "aclnnAddmm_MatMulCommon_MatMulV2",
+        "count": 420,
+        "dur_median_us": 31.08,
+        "dur_total_us": 13022.619999999995
+      },
+      {
+        "name": "aclnnMatmul_MatMulV3Common_MatMulV3",
+        "count": 84,
+        "dur_median_us": 1928.15,
+        "dur_total_us": 175570.2999999999
+      }
+    ]
+  },
+  {
+    "trace": "/workspace/kvcache-dev/benchmark_results/ai_core_scheduling/profiling_e1_async/e1_async_cap48_chrome_trace.json",
+    "npu_events": 7996,
+    "timeline_span_ms": 1267.014,
+    "npu_streams": {
+      "47": 7838,
+      "44": 52,
+      "43": 58,
+      "40": 48
+    },
+    "model_kernel_count": 6755,
+    "model_streams": {
+      "47": 6739,
+      "43": 16
+    },
+    "model_busy_ms": 737.6905,
+    "model_busy_ratio": 0.5822275839098857,
+    "aes_kernel_count": 48,
+    "aes_big_kernel_count": 16,
+    "aes_small_kernel_count": 32,
+    "aes_big_dur": {
+      "count": 16,
+      "min_us": 19045.58,
+      "median_us": 19059.77,
+      "p95_us": 19071.08,
+      "max_us": 19091.22,
+      "sum_us": 304935.12
+    },
+    "aes_small_dur": {
+      "count": 32,
+      "min_us": 8.06,
+      "median_us": 12.46,
+      "p95_us": 13.94,
+      "max_us": 14.2,
+      "sum_us": 358.65999999999997
+    },
+    "aes_big_streams": {
+      "43": 16
+    },
+    "aes_big_busy_ms": 304.9345,
+    "aes_big_first_start_ms": 275.5035,
+    "aes_big_last_end_ms": 666.7855,
+    "aes_big_model_overlap_ms": 296.96925,
+    "aes_big_overlap_ratio_of_aes": 0.9738788165983187,
+    "aes_big_kernels_overlapping_model": 16,
+    "top_model_kernels": [
+      {
+        "name": "aclnnInplaceCopy_SliceAiCore_Slice",
+        "count": 1376,
+        "dur_median_us": 2.26,
+        "dur_total_us": 22619.24000000007
+      },
+      {
+        "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+        "count": 1276,
+        "dur_median_us": 127.96,
+        "dur_total_us": 171742.35999999978
+      },
+      {
+        "name": "AddRmsNormBias",
+        "count": 896,
+        "dur_median_us": 3.64,
+        "dur_total_us": 135530.42000000025
+      },
+      {
+        "name": "aclnnAddmm_CastAiCore_Cast",
+        "count": 448,
+        "dur_median_us": 1.9,
+        "dur_total_us": 852.6400000000007
+      },
+      {
+        "name": "_triton_rope",
+        "count": 448,
+        "dur_median_us": 3.64,
+        "dur_total_us": 4819.660000000005
+      },
+      {
+        "name": "ReshapeAndCacheNdKernel",
+        "count": 448,
+        "dur_median_us": 3.14,
+        "dur_total_us": 2117.1000000000026
+      },
+      {
+        "name": "FusedInferAttentionScore",
+        "count": 448,
+        "dur_median_us": 34.08,
+        "dur_total_us": 25582.380000000005
+      },
+      {
+        "name": "SwiGlu",
+        "count": 448,
+        "dur_median_us": 10.64,
+        "dur_total_us": 167634.54000000027
+      },
+      {
+        "name": "aclnnAddmm_MatMulCommon_MatMulV2",
+        "count": 420,
+        "dur_median_us": 30.89,
+        "dur_total_us": 13014.919999999996
+      },
+      {
+        "name": "aclnnMatmul_MatMulV3Common_MatMulV3",
+        "count": 84,
+        "dur_median_us": 1947.2,
+        "dur_total_us": 174288.58000000005
+      }
+    ]
+  },
+  {
+    "trace": "/workspace/kvcache-dev/benchmark_results/ai_core_scheduling/profiling_e1_async_cap24/e1_async_cap24_chrome_trace.json",
+    "npu_events": 7990,
+    "timeline_span_ms": 1257.909,
+    "npu_streams": {
+      "47": 7832,
+      "43": 56,
+      "44": 56,
+      "40": 46
+    },
+    "model_kernel_count": 6755,
+    "model_streams": {
+      "47": 6739,
+      "43": 16
+    },
+    "model_busy_ms": 442.72275,
+    "model_busy_ratio": 0.3519513335225362,
+    "aes_kernel_count": 48,
+    "aes_big_kernel_count": 16,
+    "aes_small_kernel_count": 32,
+    "aes_big_dur": {
+      "count": 16,
+      "min_us": 38123.34,
+      "median_us": 38127.59,
+      "p95_us": 38130.6,
+      "max_us": 38215.28,
+      "sum_us": 610121.8
+    },
+    "aes_small_dur": {
+      "count": 32,
+      "min_us": 8.56,
+      "median_us": 10.01,
+      "p95_us": 14.3,
+      "max_us": 14.72,
+      "sum_us": 369.88000000000005
+    },
+    "aes_big_streams": {
+      "43": 16
+    },
+    "aes_big_busy_ms": 610.122,
+    "aes_big_first_start_ms": 276.14075,
+    "aes_big_last_end_ms": 921.4595,
+    "aes_big_model_overlap_ms": 125.56325,
+    "aes_big_overlap_ratio_of_aes": 0.20580023339594375,
+    "aes_big_kernels_overlapping_model": 16,
+    "top_model_kernels": [
+      {
+        "name": "aclnnInplaceCopy_SliceAiCore_Slice",
+        "count": 1376,
+        "dur_median_us": 2.2,
+        "dur_total_us": 3800.6599999999457
+      },
+      {
+        "name": "aclnnMatmul_MatMulCommon_MatMulV2",
+        "count": 1276,
+        "dur_median_us": 127.9,
+        "dur_total_us": 171676.75999999998
+      },
+      {
+        "name": "AddRmsNormBias",
+        "count": 896,
+        "dur_median_us": 3.66,
+        "dur_total_us": 10054.899999999967
+      },
+      {
+        "name": "aclnnAddmm_CastAiCore_Cast",
+        "count": 448,
+        "dur_median_us": 1.78,
+        "dur_total_us": 802.1800000000004
+      },
+      {
+        "name": "_triton_rope",
+        "count": 448,
+        "dur_median_us": 3.56,
+        "dur_total_us": 4772.080000000007
+      },
+      {
+        "name": "ReshapeAndCacheNdKernel",
+        "count": 448,
+        "dur_median_us": 3.34,
+        "dur_total_us": 2244.000000000001
+      },
+      {
+        "name": "FusedInferAttentionScore",
+        "count": 448,
+        "dur_median_us": 34.29,
+        "dur_total_us": 25740.86000000001
+      },
+      {
+        "name": "SwiGlu",
+        "count": 448,
+        "dur_median_us": 11.1,
+        "dur_total_us": 16333.260000000006
+      },
+      {
+        "name": "aclnnAddmm_MatMulCommon_MatMulV2",
+        "count": 420,
+        "dur_median_us": 30.75,
+        "dur_total_us": 12919.319999999987
+      },
+      {
+        "name": "aclnnMatmul_MatMulV3Common_MatMulV3",
+        "count": 84,
+        "dur_median_us": 1952.9099999999999,
+        "dur_total_us": 174653.78000000003
+      }
+    ]
+  }
+]

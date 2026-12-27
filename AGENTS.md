@@ -9,12 +9,13 @@ AccLLM：Ascend 910B2 上 KV Cache 加密卸载（含 Store 加密流水线与�
   - [`docs/architecture.md`](docs/architecture.md)：架构/数据流/流水线/内容索引/安全元数据/限制
   - [`docs/implementation.md`](docs/implementation.md)：环境/部署/算子安装/排障
   - [`docs/testing.md`](docs/testing.md)：测试/性能结果
+  - [`docs/ai_core_scheduling.md`](docs/ai_core_scheduling.md)：AI-Core 调度/加解密干扰/优化实测与创新点
   - [`docs/reference/lmcache-analysis.md`](docs/reference/lmcache-analysis.md)：LMCache 流程参考
 - 910B 代码全部在 `impl/910b2/`：
   - `lmcache_ascend_overlay/` → 覆盖到 `/workspace/LMCache-Ascend/`
   - `code/aes_ctr_decrypt_op/` → C 扩展源码（独立维护，不引用 `accllm_package`）
   - `patches/` → 相对 LMCache-Ascend `dsv4_support_045`(bbcdf0e) 的增量 diff
-  - `scripts/` / `tests/` → 安装、部署、验证、基准
+  - `scripts/` / `tests/` / `benchmarks/` → 安装、部署、验证、基准、AI-Core 调度/干扰实验
 - `aclllm_package/` 仅保留 310P 历史代码归档（见其 README），不再新增/修改功能。
 
 ## 本机环境（已核验）
@@ -45,6 +46,14 @@ AccLLM：Ascend 910B2 上 KV Cache 加密卸载（含 Store 加密流水线与�
   在 import 时读取，修改后必须重启进程。
 - `ACCLLM_PIPELINE=1`（默认）/`=0`：Store 双缓冲流水线开关；`ACCLLM_PIPELINE_DEPTH=2`。
   仅对加密开启、chunk 数 ≥2、标准 flat 单组 `KV_2LTD`/`KV_MLA_FMT` 生效；单 chunk/其他格式回退旧路径。
+- `ACCLLM_AES_MAX_BLOCKS`（默认未设置=48）：自定义 AES 算子 host tiling 限制 AIV blockDim 预算
+  （需已安装带该补丁的 custom_aes_ctr；当前源 `/root/npu_aes_ctr_operator` 提交 `324979e`，
+  主仓库补丁 `impl/910b2/patches/aes_ctr_blockdim_cap.patch`）；受 Nnopbase shape-keyed tiling cache 限制，
+  运行时修改进程 env 仅对首次 shape 生效，需按进程启动设置。
+- `ACCLLM_STORE_STREAM_PRIORITY` / `ACCLLM_LOAD_STREAM_PRIORITY` / `ACCLLM_COPY_STREAM_PRIORITY`
+  （默认 0）：connector 可选 NPU stream priority（本机实测对 AIV 争抢无明显收益，保留接口）。
+- `LMCACHE_STORE_ASYNC=1`（LMCache-Ascend 配置）：后台 store 路径；已用 `aes_ctr.py` `_AES_OP_LOCK`
+  修复后台/前台并发调用 ACLNN AES segfault；异步实验建议 `LMCACHE_MAX_LOCAL_CPU_SIZE>=20`。
 - `ACCLLM_TOKEN_KEY` / `ACCLLM_TOKEN_KEY_FILE`：`K_token`（16B hex，内容索引 token 加密，NPU 侧）；
 - `ACCLLM_INDEX_KEY` / `ACCLLM_INDEX_KEY_FILE`：`K_idx`（32B hex，CPU HMAC 内容索引）；
   `K_token`/`K_idx`/`K_kv` 独立；多 worker/多卡/远程缓存需共享同一组 keys 否则缓存 miss；
@@ -62,6 +71,10 @@ cp -r impl/910b2/lmcache_ascend_overlay/lmcache_ascend /workspace/LMCache-Ascend
 bash impl/910b2/scripts/run_verify.sh
 bash impl/910b2/scripts/run_pipeline_tests.sh
 bash impl/910b2/scripts/run_content_index_tests.sh
+$PY impl/910b2/tests/test_aes_ctr_concurrent.py
+# AI-Core 调度/干扰实测（详见 docs/ai_core_scheduling.md 第 8.1 节）
+$PY impl/910b2/benchmarks/run_workload_matrix.py --suite core --modes B0,B1,E0,E1 --repeats 5 --max-model-len 2048
+$PY impl/910b2/benchmarks/run_interference.py --mode B0 --repeats 5 --max-model-len 2048
 DEVICE=0 MAX_TOKENS=24 bash impl/910b2/scripts/run_content_index_e2e.sh
 bash impl/910b2/scripts/run_pipeline_bench.sh
 bash impl/910b2/scripts/run_content_index_bench.sh
@@ -84,5 +97,10 @@ bash impl/910b2/scripts/run_content_index_bench.sh
   后续可用 NPU `TokenHash` 算子/接口（`content_index.py` 的 `TokenHashProvider` 占位）改进。
 - Layer 1 未解决：vLLM CPU 侧 `token_ids`/prompt 仍为明文。
 - 当前 KV 密文无 MAC/完整性认证；开启内容索引后旧缓存 key 不兼容，需清空或新 namespace。
+- 默认同步 store 的 AES 占 48 AIV 且阻塞请求；实测与模型并发可致推理吞吐 -54%；`ACCLLM_PIPELINE` 只隐藏 D2H。
+  可 `ACCLLM_AES_MAX_BLOCKS=24` + `LMCACHE_STORE_ASYNC=1` 改善 store 主导负载，但静态 cap 同时限制 load
+  （w2 shared c32 TTFT 劣化 +46%），load/store 分级预算需扩展算子 tiling attr/接口。
+- 异步 store 后台/前台并发 ACLNN 调用必须经 `_AES_OP_LOCK`（已修复）；无界队列需控制
+  `LMCACHE_MAX_LOCAL_CPU_SIZE`/队列长度。
 - 自定义算子 `test_aes_ctr_decrypt.py` 的极小 2D 输入会触发 blockDim=1 内核异常，
   不代表真实路径；真实验证用 1D key `[16]` + 大 KV chunk。

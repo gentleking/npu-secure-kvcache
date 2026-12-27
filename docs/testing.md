@@ -15,7 +15,9 @@ source impl/910b2/scripts/env.sh
 |---|---|
 | `impl/910b2/scripts/run_verify.sh` | crypto 单测 4/4 + KV 加密字节差异验证 |
 | `impl/910b2/scripts/run_pipeline_tests.sh` | 异步算子 + pipeline 单测 + crypto/verify 回归 |
-| `impl/910b2/scripts/run_content_index_tests.sh` | 内容索引单测 + 异步算子 + pipeline + crypto/verify 回归 |
+| `impl/910b2/scripts/run_content_index_tests.sh` | 内容索引单测 + 异步算子 + pipeline + crypto/verify 回归 + 并发 AES 线程安全回归 |
+| `impl/910b2/tests/test_aes_ctr_concurrent.py` | 并发 sync load + async store AES 调用线程安全回归（可单独运行） |
+| `impl/910b2/benchmarks/` | AI-Core 调度/干扰/优化实测 harness 与聚合脚本（见第 5 节及 [`ai_core_scheduling.md`](ai_core_scheduling.md)） |
 | `impl/910b2/scripts/run_e2e.sh` | plain + encrypted 端到端（默认 chunk=256） |
 | `impl/910b2/scripts/run_pipeline_e2e.sh` | 多 chunk 端到端：plain / encrypted+pipeline / encrypted+legacy |
 | `impl/910b2/scripts/run_content_index_e2e.sh` | 多 chunk 端到端：plain vs encrypted+content index+pipeline |
@@ -33,6 +35,7 @@ source impl/910b2/scripts/env.sh
 | `impl/910b2/tests/test_content_index.py` | **6/6 passed** |
 | `impl/910b2/tests/test_aes_ctr_async.py` | **2/2 passed** |
 | `impl/910b2/tests/test_pipeline_store.py` | **5/5 passed** |
+| `impl/910b2/tests/test_aes_ctr_concurrent.py` | **1/1 PASS**（并发 sync load + async store 无崩溃/结果正确；async store 崩溃修复回归） |
 | `impl/910b2/tests/test_aes_ctr.py` | **4/4 passed** |
 | `impl/910b2/tests/accllm-kvmonitor-verify.py` | 解密一致；加密前后字节差异 **99.6%**（约 731万/7340032 字节） |
 
@@ -148,3 +151,25 @@ legacy vs pipeline store（中位数）：
 分析：瓶颈为每次 NPU 加密调用固定开销（~0.39 ms/chunk），CPU HMAC 仅 ~0.011 ms；
 相对单 chunk KV AES ~19 ms 及秒级推理延迟额外开销占比很小（~2% KV 加密耗时量级）。
 如未来 chunk 数很大，可将 NPU 加密/哈希合并为算子或批量处理进一步降低。
+
+
+---
+
+## 5. AI-Core 调度、加解密干扰与优化实测（2026-12-27）
+
+完整实验方案、负载矩阵、结果表、kernel/stream trace 分析与创新点见
+[`ai_core_scheduling.md`](ai_core_scheduling.md)。要点：
+
+| 项目 | 结果摘要 |
+|---|---|
+| B0 基线（无加密） | light512 TTFT 122ms/19 tok/s；w3 unique c32 outTPS 258；trace 模型 kernel busy 444/1191ms（37%） |
+| E0/E1 加密劣化 | w3 unique c32 TTFT 1012→1835ms、outTPS 207→141（-32%）；w2 shared c64 outTPS 497→210（-58%）；store/retrieve cost 3.5/2.6→42/42ms |
+| 合成干扰 W4 | AES 48 AIV 使 w3 c32 outTPS 265→123（-54%）、TPOT 70→153ms；AES/模型 kernel 重叠 97.4%，模型 busy 444→738ms |
+| 核预算 cap24 | 合成干扰 outTPS 恢复 249（-6%），AES 吞吐减半；trace 模型 busy 回到 443ms、重叠 20.6% |
+| Async store + cap24 | w3 unique c32 TTFT 1863→1024ms、outTPS 139→211（plain 212）；w2 shared c32 因 load 被同限反而 2068→3027ms |
+| 自动测试/回归 | 全部单测通过；新增 `test_aes_ctr_concurrent.py` 通过；LMCache 模式输出一致性全部 True |
+| 结果文件 | `impl/910b2/benchmarks/results/{core_matrix_aggregated,interference_B0_aggregated,optimization_summary,trace_summary,log_cost_stats}.json` |
+| 原始数据 | `/workspace/kvcache-dev/benchmark_results/ai_core_scheduling/` |
+
+复现命令见 `docs/ai_core_scheduling.md` 第 8.1 节；算子 host tiling 改动为外部仓库
+`/root/npu_aes_ctr_operator` 提交 `324979e`，主仓库补丁 `impl/910b2/patches/aes_ctr_blockdim_cap.patch`。
