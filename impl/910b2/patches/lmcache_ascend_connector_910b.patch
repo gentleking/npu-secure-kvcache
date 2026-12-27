@@ -1,8 +1,7 @@
 # AccLLM 910B port onto LMCache-Ascend dsv4_support_045 (base commit bbcdf0e)
 # Apply with: git apply patches/lmcache_ascend_connector_910b.patch
-
 diff --git a/lmcache_ascend/v1/npu_connector/npu_connectors.py b/lmcache_ascend/v1/npu_connector/npu_connectors.py
-index a771ef9..776e032 100644
+index a771ef9..07df332 100644
 --- a/lmcache_ascend/v1/npu_connector/npu_connectors.py
 +++ b/lmcache_ascend/v1/npu_connector/npu_connectors.py
 @@ -2,6 +2,7 @@
@@ -21,7 +20,7 @@ index a771ef9..776e032 100644
  import torch
  
  # First Party
-@@ -39,10 +41,25 @@ from lmcache_ascend.v1.slot_mapping_utils import (
+@@ -39,10 +41,36 @@ from lmcache_ascend.v1.slot_mapping_utils import (
      compute_mp_plane_launch_row,
  )
  from lmcache_ascend.v1.transfer_context import AscendBaseTransferContext
@@ -44,10 +43,32 @@ index a771ef9..776e032 100644
 +except ValueError:
 +    _PIPELINE_DEPTH = 2
 +
++
++def _acc_stream_priority(env_name: str, default: int = 0) -> int:
++    """AccLLM: optional NPU stream priority override (lower value = higher priority)."""
++    raw = os.environ.get(env_name, "").strip()
++    if not raw:
++        return default
++    try:
++        return int(raw)
++    except ValueError:
++        return default
++
  _IS_310P = None
  
  
-@@ -806,6 +823,18 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -803,9 +831,29 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+ 
+         super().__init__(hidden_dim_size, num_layers, use_gpu, **kwargs)
+ 
++        # AccLLM: optional stream priority overrides for AI-Core co-scheduling experiments
++        store_prio = _acc_stream_priority("ACCLLM_STORE_STREAM_PRIORITY", 0)
++        load_prio = _acc_stream_priority("ACCLLM_LOAD_STREAM_PRIORITY", 0)
++        if store_prio != 0:
++            self.store_stream = torch.npu.Stream(priority=store_prio)
++        if load_prio != 0:
++            self.load_stream = torch.npu.Stream(priority=load_prio)
++
          self._failed_load_req_ids: Set[str] = set()
          self._failed_load_lock = threading.Lock()
  
@@ -66,7 +87,7 @@ index a771ef9..776e032 100644
          if is_310p():
              assert "num_kv_head" in kwargs, ("num_kv_head should be provided in 310p",)
              assert "head_size" in kwargs, ("head_size should be provided in 310p",)
-@@ -814,6 +843,220 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -814,6 +862,226 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
              self.dtype = kwargs["dtype"]
              self.device = kwargs["device"]
  
@@ -97,7 +118,13 @@ index a771ef9..776e032 100644
 +    def _ensure_store_copy_stream(self) -> torch.npu.Stream:
 +        """AccLLM: 延迟创建 store D2H 拷贝 stream。"""
 +        if self._store_copy_stream is None:
-+            self._store_copy_stream = torch.npu.Stream(device=self.kvcaches_device)
++            copy_prio = _acc_stream_priority("ACCLLM_COPY_STREAM_PRIORITY", 0)
++            if copy_prio != 0:
++                self._store_copy_stream = torch.npu.Stream(
++                    device=self.kvcaches_device, priority=copy_prio
++                )
++            else:
++                self._store_copy_stream = torch.npu.Stream(device=self.kvcaches_device)
 +        return self._store_copy_stream
 +
 +    def _allocate_store_pipeline_slots(
@@ -287,7 +314,7 @@ index a771ef9..776e032 100644
      def initialize_kvcaches_ptr(self, **kwargs) -> None:
          """Initialize KV cache pointers using Ascend-safe permute for pool slices."""
          if "kvcaches" in kwargs:
-@@ -1553,10 +1796,23 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1553,10 +1821,23 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
              "kvcaches should be provided in kwargs or initialized beforehand."
          )
  
@@ -315,7 +342,7 @@ index a771ef9..776e032 100644
  
          kv_cache_pointers = self._initialize_pointers(self.kvcaches)
  
-@@ -1589,19 +1845,29 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1589,19 +1870,29 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
                      " order to be processed by VLLMPagedMemNPUConnector."
                  )
  
@@ -357,7 +384,7 @@ index a771ef9..776e032 100644
  
      def _has_per_group_transfer_infra(self) -> bool:
          """True when per-NPU-group pointer tables and params are initialized."""
-@@ -1876,39 +2142,29 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1876,39 +2167,29 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
                      " order to be processed by VLLMPagedMemNPUConnector."
                  )
  
@@ -419,7 +446,7 @@ index a771ef9..776e032 100644
  
          if not no_sync and not memory_obj.tensor.is_cuda:
              # Force a synchronize if the target buffer is NOT CUDA device
-@@ -2144,12 +2400,6 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -2144,12 +2425,6 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
          self._ensure_mp_launch_meta_for_batch(
              starts, ends, kwargs, stream=self.store_stream
          )
@@ -432,7 +459,7 @@ index a771ef9..776e032 100644
          ordering_event = kwargs.pop("ordering_event", None)
          current_stream = torch.npu.current_stream()
          if ordering_event is not None:
-@@ -2157,6 +2407,22 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -2157,6 +2432,22 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
          else:
              self.store_stream.wait_stream(current_stream)
  

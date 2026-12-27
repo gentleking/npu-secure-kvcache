@@ -24,6 +24,7 @@ API:
 
 import os
 import sys
+import threading
 
 import torch
 
@@ -37,6 +38,8 @@ _cust_api_lib = "/usr/local/Ascend/cann-8.5.1/opp/vendors/custom_aes_ctr/op_api/
 _curr_ld = os.environ.get("LD_LIBRARY_PATH", "")
 if _cust_api_lib not in _curr_ld:
     os.environ["LD_LIBRARY_PATH"] = f"{_cust_api_lib}:{_curr_ld}"
+
+_AES_OP_LOCK = threading.Lock()
 
 from aes_ctr_decrypt_op import (
     npu_aes_ctr_decrypt,
@@ -63,7 +66,8 @@ def aes_ctr_encrypt(
     """
     input_bytes = tensor.view(torch.uint8)
 
-    output_bytes = npu_aes_ctr_decrypt(input_bytes, key)
+    with _AES_OP_LOCK:
+        output_bytes = npu_aes_ctr_decrypt(input_bytes, key)
 
     input_bytes.view(-1).copy_(output_bytes.view(-1))
 
@@ -76,13 +80,14 @@ def aes_ctr_workspace_size(
     out: torch.Tensor,
 ) -> int:
     """查询 aclnnAesCtrDecrypt 当前 shape 所需的 workspace 字节数。"""
-    return int(
-        npu_aes_ctr_workspace_size(
-            tensor.view(torch.uint8),
-            key,
-            out.view(torch.uint8),
+    with _AES_OP_LOCK:
+        return int(
+            npu_aes_ctr_workspace_size(
+                tensor.view(torch.uint8),
+                key,
+                out.view(torch.uint8),
+            )
         )
-    )
 
 
 def aes_ctr_encrypt_out_async(
@@ -105,12 +110,13 @@ def aes_ctr_encrypt_out_async(
     Returns:
         传入的 out。
     """
-    npu_aes_ctr_decrypt_out_async(
-        tensor.view(torch.uint8),
-        key,
-        out.view(torch.uint8),
-        workspace,
-    )
+    with _AES_OP_LOCK:
+        npu_aes_ctr_decrypt_out_async(
+            tensor.view(torch.uint8),
+            key,
+            out.view(torch.uint8),
+            workspace,
+        )
     return out
 
 
@@ -123,4 +129,5 @@ def d2h_copy_async(
     要求 dst_cpu 为 ACL 注册的 pinned host memory（LMCache MixedMemoryAllocator
     通过 aclrtMallocHost + aclrtHostRegister 分配），否则 ACL 可能退化为同步拷贝。
     """
-    npu_memcpy_d2h_async(dst_cpu, src_npu)
+    with _AES_OP_LOCK:
+        npu_memcpy_d2h_async(dst_cpu, src_npu)

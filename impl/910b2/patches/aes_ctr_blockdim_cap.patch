@@ -1,0 +1,39 @@
+diff --git a/aes_ctr_decrypt/AesCtrDecrypt/op_host/aes_ctr_decrypt.cpp b/aes_ctr_decrypt/AesCtrDecrypt/op_host/aes_ctr_decrypt.cpp
+index ece68fd..66c706b 100644
+--- a/aes_ctr_decrypt/AesCtrDecrypt/op_host/aes_ctr_decrypt.cpp
++++ b/aes_ctr_decrypt/AesCtrDecrypt/op_host/aes_ctr_decrypt.cpp
+@@ -29,6 +29,9 @@
+ #include "aes_ctr_decrypt_tiling.h"
+ #include "register/op_def_registry.h"
+ #include "platform/platform_ascendc.h"
++#include <algorithm>
++#include <cerrno>
++#include <cstdlib>
+ 
+ 
+ /**
+@@ -61,9 +64,22 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
+   if (aivNum == 0) {
+     aivNum = 8;
+   }
++  // 可选：限制本次算子调用的 AIV blockDim，为并发的模型推理预留 Vector 核。
++  // 未设置 ACCLLM_AES_MAX_BLOCKS 时保持原行为（使用全部可用 AIV）。
++  uint32_t maxBlocks = aivNum;
++  const char* maxBlocksEnv = std::getenv("ACCLLM_AES_MAX_BLOCKS");
++  if (maxBlocksEnv != nullptr && maxBlocksEnv[0] != '\0') {
++    char* endPtr = nullptr;
++    errno = 0;
++    unsigned long parsed = std::strtoul(maxBlocksEnv, &endPtr, 10);
++    if (errno == 0 && endPtr != maxBlocksEnv && parsed > 0) {
++      maxBlocks = static_cast<uint32_t>(
++          std::min<unsigned long>(parsed, static_cast<unsigned long>(aivNum)));
++    }
++  }
+   uint64_t totalUnits = (totalLength + kDataUnitBytes - 1) / kDataUnitBytes;
+-  uint32_t blockDim = totalUnits < static_cast<uint64_t>(aivNum) ?
+-      static_cast<uint32_t>(totalUnits) : aivNum;
++  uint32_t blockDim = totalUnits < static_cast<uint64_t>(maxBlocks) ?
++      static_cast<uint32_t>(totalUnits) : maxBlocks;
+   if (blockDim == 0) {
+     blockDim = 1;
+   }

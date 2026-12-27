@@ -60,6 +60,17 @@ try:
 except ValueError:
     _PIPELINE_DEPTH = 2
 
+
+def _acc_stream_priority(env_name: str, default: int = 0) -> int:
+    """AccLLM: optional NPU stream priority override (lower value = higher priority)."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
 _IS_310P = None
 
 
@@ -820,6 +831,14 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
 
         super().__init__(hidden_dim_size, num_layers, use_gpu, **kwargs)
 
+        # AccLLM: optional stream priority overrides for AI-Core co-scheduling experiments
+        store_prio = _acc_stream_priority("ACCLLM_STORE_STREAM_PRIORITY", 0)
+        load_prio = _acc_stream_priority("ACCLLM_LOAD_STREAM_PRIORITY", 0)
+        if store_prio != 0:
+            self.store_stream = torch.npu.Stream(priority=store_prio)
+        if load_prio != 0:
+            self.load_stream = torch.npu.Stream(priority=load_prio)
+
         self._failed_load_req_ids: Set[str] = set()
         self._failed_load_lock = threading.Lock()
 
@@ -870,7 +889,13 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
     def _ensure_store_copy_stream(self) -> torch.npu.Stream:
         """AccLLM: 延迟创建 store D2H 拷贝 stream。"""
         if self._store_copy_stream is None:
-            self._store_copy_stream = torch.npu.Stream(device=self.kvcaches_device)
+            copy_prio = _acc_stream_priority("ACCLLM_COPY_STREAM_PRIORITY", 0)
+            if copy_prio != 0:
+                self._store_copy_stream = torch.npu.Stream(
+                    device=self.kvcaches_device, priority=copy_prio
+                )
+            else:
+                self._store_copy_stream = torch.npu.Stream(device=self.kvcaches_device)
         return self._store_copy_stream
 
     def _allocate_store_pipeline_slots(
